@@ -236,6 +236,8 @@ progress marker attached
 
 产物位于 `app/build/outputs/apk/debug/app-debug.apk`。Release 构建若未提供签名参数，会生成未签名 APK。
 
+工具用途、环境配置、原包分析、LSPatch 打包和设备验证步骤见[安卓补丁工具与交接指南](docs/安卓补丁工具与交接指南.md)。
+
 ## 开发与贡献
 
 提交改动前请运行：
