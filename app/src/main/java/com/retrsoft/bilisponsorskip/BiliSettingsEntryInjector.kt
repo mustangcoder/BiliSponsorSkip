@@ -77,8 +77,16 @@ internal class BiliSettingsEntryInjector(
         normalizeRootOrder(screen)
         XposedHelpers.callMethod(preference, "setOrder", 0)
         runCatching { XposedHelpers.callMethod(preference, "setIconSpaceReserved", false) }
-        installClickListener(preferenceClass, preference, activity)
+        installClickListener(preferenceClass, preference) { openSettings(activity) }
         val added = XposedHelpers.callMethod(screen, "addPreference", preference) as? Boolean ?: false
+        val ai = preferenceClass.getConstructor(Context::class.java).newInstance(activity)
+        XposedHelpers.callMethod(ai, "setKey", "bilisponsorskip_ai_settings")
+        XposedHelpers.callMethod(ai, "setTitle", "空降助手 · AI 广告识别")
+        XposedHelpers.callMethod(ai, "setSummary", "可选的自建转录服务，默认关闭")
+        XposedHelpers.callMethod(ai, "setOrder", 1)
+        runCatching { XposedHelpers.callMethod(ai, "setIconSpaceReserved", false) }
+        installClickListener(preferenceClass, ai) { settings.ai.show(activity) }
+        XposedHelpers.callMethod(screen, "addPreference", ai)
         val firstKey = runCatching {
             val first = XposedHelpers.callMethod(screen, "getPreference", 0)
             XposedHelpers.callMethod(first, "getKey") as? String
@@ -90,11 +98,11 @@ internal class BiliSettingsEntryInjector(
         val count = XposedHelpers.callMethod(screen, "getPreferenceCount") as? Int ?: return
         val existing = List(count) { index -> XposedHelpers.callMethod(screen, "getPreference", index) }
         existing.forEachIndexed { index, preference ->
-            XposedHelpers.callMethod(preference, "setOrder", index + 1)
+            XposedHelpers.callMethod(preference, "setOrder", index + 2)
         }
     }
 
-    private fun installClickListener(preferenceClass: Class<*>, preference: Any, activity: Activity) {
+    private fun installClickListener(preferenceClass: Class<*>, preference: Any, onClick: () -> Unit) {
         val setter = preferenceClass.methods.firstOrNull { method ->
             method.name == "setOnPreferenceClickListener" &&
                 method.parameterTypes.size == 1 && method.parameterTypes[0].isInterface
@@ -106,7 +114,7 @@ internal class BiliSettingsEntryInjector(
                 method.name == "hashCode" -> System.identityHashCode(proxy)
                 method.name == "equals" -> proxy === args?.firstOrNull()
                 method.returnType == Boolean::class.javaPrimitiveType -> {
-                    openSettings(activity)
+                    onClick()
                     true
                 }
                 else -> null

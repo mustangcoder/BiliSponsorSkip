@@ -1,0 +1,98 @@
+"""单人手机入口，公开两条广告任务接口，内部使用专用双向 TLS 证书。"""
+
+import hashlib
+import os
+import re
+import secrets
+import ssl
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class Video(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    videoId: str = Field(pattern=r"^BV[A-Za-z0-9]{10}$")
+    cid: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+
+
+def create_mobile(upstream, binding, invite_hash):
+    guard = threading.Lock()
+    if not re.fullmatch("[a-f0-9]{64}", invite_hash):
+        raise ValueError("配对配置无效")
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            upstream.close()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+
+    def check(auth, invite=""):
+        if not re.fullmatch("Bearer [a-f0-9]{64}", auth):
+            raise HTTPException(401)
+        device = hashlib.sha256(auth[7:].encode()).hexdigest()
+        with guard:
+            if binding.exists():
+                if not secrets.compare_digest(binding.read_text().strip(), device):
+                    raise HTTPException(403)
+                return
+            if not invite or not secrets.compare_digest(
+                hashlib.sha256(invite.encode()).hexdigest(), invite_hash
+            ):
+                raise HTTPException(401)
+            temp = binding.with_suffix(".tmp")
+            temp.write_text(device)
+            temp.chmod(0o600)
+            temp.replace(binding)
+
+    def forward(path, body=None):
+        try:
+            resp = upstream.post(path, json=body) if body is not None else upstream.get(path)
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            raise HTTPException(code if code in (404, 422, 429, 503) else 502) from None
+        except httpx.HTTPError:
+            raise HTTPException(502) from None
+        return Response(
+            content=resp.content, media_type="application/json", headers={"Cache-Control": "no-store"}
+        )
+
+    @app.post("/v1/pair", status_code=204)
+    def pair(authorization: str = Header(""), x_enrollment: str = Header("")):
+        check(authorization, x_enrollment)
+        return Response(status_code=204)
+
+    @app.post("/v1/jobs")
+    def submit(video: Video, authorization: str = Header("")):
+        check(authorization)
+        return forward("/v1/jobs", video.model_dump())
+
+    @app.get("/v1/jobs/{job}")
+    def get_job(job: str, authorization: str = Header("")):
+        check(authorization)
+        if not re.fullmatch("[0-9a-f]{32}", job):
+            raise HTTPException(404)
+        return forward("/v1/jobs/" + job)
+
+    return app
+
+
+def create_app():
+    ctx = ssl.create_default_context(cafile="ca.crt")
+    ctx.load_cert_chain("mobile.crt", os.environ["MOBILE_CERT_KEY"])
+    client = httpx.Client(
+        base_url="https://127.0.0.1:18765",
+        verify=ctx,
+        trust_env=False,
+        timeout=40,
+        headers={"Authorization": "Bearer " + os.environ["CLIENT_TOKEN"]},
+    )
+    return create_mobile(client, Path(os.environ["STATE_DIRECTORY"]) / "device", os.environ["ENROLL_HASH"])

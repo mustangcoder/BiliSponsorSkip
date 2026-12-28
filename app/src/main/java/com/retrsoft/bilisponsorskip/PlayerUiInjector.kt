@@ -28,6 +28,24 @@ import java.util.WeakHashMap
 import kotlin.math.ceil
 import kotlin.math.max
 
+internal data class PromotionBadge(val category: String, val label: String)
+
+internal fun promotionBadge(segments: List<SponsorBlockClient.Segment>): PromotionBadge? {
+    // 只统计合并、过滤后实际展示的片段，同一分类的两种来源不重复计数。
+    val categories = listOf("sponsor", "selfpromo", "exclusive_access").filter { category ->
+        segments.any { it.category == category }
+    }
+    val category = categories.firstOrNull() ?: return null
+    val sponsors = segments.filter { it.category == "sponsor" }
+    val source = when {
+        sponsors.none { it.isAi } -> ""
+        sponsors.all { it.isAi } -> "AI 标记 · "
+        else -> "社区 + AI · "
+    }
+    val extra = if (categories.size > 1) " +${categories.size - 1}" else ""
+    return PromotionBadge(category, source + category.categoryLabel() + extra)
+}
+
 internal class PlayerUiInjector(
     private val application: Application,
     private val controller: SkipController,
@@ -154,13 +172,8 @@ internal class PlayerUiInjector(
 
     private fun renderTitleLabel(activity: Activity, snapshot: SkipController.UiSnapshot) {
         val video = snapshot.video ?: return
-        // Title badges describe promotion and whole-video labels, rather than every segment type.
-        // Keep sponsor first regardless of the segments' chronological order; exclusive access is
-        // the upstream full-video-only category and appears as a title tag without becoming an interval.
-        val categories = listOf("sponsor", "selfpromo", "exclusive_access").filter { category ->
-            snapshot.segments.any { it.category == category }
-        }
-        if (categories.isEmpty()) {
+        val badge = promotionBadge(snapshot.segments)
+        if (badge == null) {
             clearTitleLabels()
             return
         }
@@ -220,13 +233,12 @@ internal class PlayerUiInjector(
         }
 
         restoreTitleLabelsExcept(titleTargets)
-        val label = categories.first().categoryLabel() + if (categories.size > 1) " +${categories.size - 1}" else ""
         titleTargets.forEach { title ->
             decorateTitle(
                 title,
                 video,
-                label,
-                categories.first(),
+                badge.label,
+                badge.category,
                 title in detailTitles,
                 title in playerTitles,
                 activity,
@@ -876,7 +888,7 @@ internal class PlayerUiInjector(
     }
 
     private class SegmentMarkerDrawable(private val host: View, private val colorForCategory: (String) -> Int) : Drawable() {
-        private data class Marker(val start: Float, val end: Float, val color: Int)
+        private data class Marker(val start: Float, val end: Float, val color: Int, val dotColor: Int?)
 
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val density = host.resources.displayMetrics.density
@@ -888,10 +900,12 @@ internal class PlayerUiInjector(
                 .filter { it.actionType != SponsorBlockClient.ACTION_FULL }
                 .sortedByDescending { it.endMs - it.startMs }
                 .map { segment ->
+                    val color = colorForCategory(segment.category)
                     Marker(
                         start = (segment.startMs.toFloat() / durationMs).coerceIn(0f, 1f),
                         end = (segment.endMs.toFloat() / durationMs).coerceIn(0f, 1f),
-                        color = colorForCategory(segment.category),
+                        color = color,
+                        dotColor = if (segment.isAi) CategoryColors.foreground(color) else null,
                     )
                 }
             if (markers == updatedMarkers) return
@@ -926,6 +940,17 @@ internal class PlayerUiInjector(
                     markerHeight / 2,
                     paint,
                 )
+                // AI 片段保留分类色，点纹跟随进度条缩放，短片段也至少显示一个点。
+                if (marker.dotColor != null && markerRight > markerLeft) {
+                    paint.color = marker.dotColor
+                    paint.alpha = markerAlpha
+                    val width = markerRight - markerLeft
+                    val count = (width / (5f * density)).toInt().coerceAtLeast(1)
+                    val radius = minOf(markerHeight * 0.25f, width * 0.35f)
+                    repeat(count) { i ->
+                        canvas.drawCircle(markerLeft + (i + 0.5f) * width / count, centerY, radius, paint)
+                    }
+                }
             }
         }
 

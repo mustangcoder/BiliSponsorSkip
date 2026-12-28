@@ -1,0 +1,114 @@
+# 自建 AI 广告识别服务
+
+用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后还会访问 DeepSeek。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
+
+## 安装
+
+在协调器和各个转录节点的本目录下运行。推荐 Linux x86-64 或 macOS arm64、Python 3.12。使用普通用户，保留至少 2 GB 临时磁盘。FFmpeg 随 imageio-ffmpeg 安装。
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+### 协调器
+
+```bash
+umask 077
+cp -n .env.example .env
+python -c 'import secrets;print(secrets.token_urlsafe(32));print(secrets.token_urlsafe(32))'
+```
+
+将两行随机值分别填入本机 .env 的 CLIENT_TOKEN 和 WORKER_TOKEN。如果只转录，设置 ASR_ONLY=1 并保留密钥为空。使用广告识别时填入 DEEPSEEK_API_KEY。不要提交、截图或把整个文件分发给节点。默认模型为 deepseek-flash，可通过 DEEPSEEK_MODEL 切换。真实模型请求可能计费，按 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 核对。模型只接收编号及语句，不接收音频、BV 号、CID 或客户端令牌。
+
+```bash
+set -a
+source .env
+set +a
+uvicorn sponsor.api:create_app --factory --workers 1 --host 127.0.0.1 --port 8765 --no-access-log
+```
+
+单个 SQLite 文件只启动一个协调进程。远程访问请在前面配置带可信证书的 HTTPS 反向代理，保留 Authorization 请求头，限制请求体和请求频率。建议仅向转录节点网络开放 /internal/。/health 仅用于进程存活检查。不要在代理日志中记录请求体、令牌或租约地址。
+
+### 转录节点
+
+仅在节点上配置下列变量。若使用多台服务器，每台都运行一份，务必使用同一组权重。首次下载约 228 MiB，脚本会校验 SHA-256。下载失败时排查网络，不要跳过校验。
+
+```bash
+source .venv/bin/activate
+export SERVICE_URL=https://skip.example.com
+export WORKER_TOKEN='替换为协调器的节点令牌'
+export ASR_THREADS=2
+export MODEL_DIR=model
+bash download-model.sh
+python -m sponsor.worker
+```
+
+同机可用 http://127.0.0.1:8765。可将协调器和一个节点放在 ColoCrossing，再在 RackNerd 放一个节点。每台先开一个常驻进程，Altare 若加入可从 1 线程开始。节点运行时不需要 DeepSeek 密钥。节点的音频分片通过网络传输，PCM 每分钟约 1.92 MB。
+
+## Android 单人版
+
+本次单人版使用单独的手机 HTTPS 入口。手机端在「我的 → 设置 → 空降助手 · AI 广告识别」启用并保存，收到连接成功提示后生效。默认关闭。只绑定第一份开启 AI 的应用数据，卸载、清除数据或换机后需要重置服务端绑定。不要转发安装包，未配对时拿到包的人可能先绑定。模块和完整 APK 均不含 DeepSeek 密钥、协调器令牌或节点密钥。
+
+- 使用 BSS_PRIVATE_BUILD=1 构建个人版，Gradle 从已忽略的 server/.cluster/ 读取 mobile.url、ca.crt 和 enroll.token。私有 CA 仅用于该地址，保留系统主机名校验。构建产物含配对码，不得公开发布。未设置此变量的通用包保留手动地址和令牌设置。
+- 单人入口使用 sponsor.mobile:create_app 工厂，独立 HTTPS 端口，单进程。仅公开 POST /v1/pair、POST /v1/jobs 和 GET /v1/jobs/{job}。ENROLL_HASH 为一次性配对码的 SHA-256 摘要。配对时客户端持久化随机设备令牌，服务端仅在 STATE_DIRECTORY/device 存摘要。使用独立的 mobile.crt、MOBILE_CERT_KEY、ca.crt 和 CLIENT_TOKEN 通过双向 TLS 转发至本机 18765 端口。维护时仅在确认换机需求后重置绑定，泄露时同步更新配对码及个人安装包。
+- 协调器启用 COMMUNITY_FIRST=1 时，按需请求先复用已完成或正在执行的任务。未命中的分 P 查询社区，匹配时标为 community 返回，查询失败返回 503，后续客户端会重试。客户端社区查询、提交及投票使用上游设置的社区服务器，默认 bsb.prts.cc。AI 服务地址和绑定凭证与社区服务器配置相互独立。
+
+## 接入 Android 通用版
+
+1. 确认已加载新版 BiliSponsorSkip 模块，进入 B 站“我的 → 设置 → 空降助手 · AI 广告识别”。只在 B 站内配置，独立模块页不持有令牌。
+2. 填入协调器 HTTPS 根地址和 CLIENT_TOKEN，开启后保存。更换地址需要重新输入令牌。凭证保存在宿主应用私有偏好中，不经过跨应用设置广播。不要在此填写 DeepSeek 密钥或节点令牌。
+3. 保持模块总开关开启，按需设置“赞助/恰饭”模式。推荐先试手动跳过。播放进度触发异步提交，约每 3 秒查询，切换分 P 或关闭功能会使旧回执失效。社区接口失败或 404 不影响 AI 查询。AI 暂不可用时保留社区功能。冷启动时广告可能先于识别结果出现，不能保证跳过片头。
+
+服务端能看到视频标识及网络来源。任务运行时会暂存音频和转录。广告任务结束或失败后删除分片行，纯转录模式的保留时间见下文。广告结果以视频标识和 CID 为键持久保存，未检出广告也会保存。只要 SQLite 数据库保留，重复播放就直接复用。失败任务 60 秒后可重新提交。删除数据库记录不等同于安全擦除磁盘或备份。AI 查询的隐私影响与社区接口不同。
+
+## 关注投稿批处理（可选，默认关闭）
+
+仅在自己有权处理音频的环境启用。使用单进程广告协调器，保持 DB_PATH 指向持久磁盘。ASR_ONLY=1 时不会启动关注扫描或 Kaggle 调度。按需转录仍由 CPU 节点抢领分片。建议 Altare 配置 ASR_THREADS=1、ASR_PREFETCH=1，ColoCrossing 使用 3 线程，RackNerd 使用 2 线程。预取最多多领一片，分配比例随节点实际完成速度变化。
+
+1. 在运行协调器的账号下安装 Kaggle CLI（实测版本 2.2.6），完成登录，用 `kaggle quota` 确认 GPU 配额。安装 `python -m pip install -r requirements-watch.txt`，保留 server/kaggle/transcribe.py。为每批预留至少 3 GB 临时空间。
+2. 在本机 .env 中设置 WATCH_UID 为自己的 B 站数字 UID，WATCH_SESSION_FILE 为专用会话文件路径，WATCH_KAGGLE_OWNER 为已登录的 Kaggle 用户名。保持 WATCH_ENABLED=0，按上文加载环境变量后，在可信终端执行 `python -m sponsor.login`。用 B 站 App 扫码并核对账号。登录工具会替换指定会话文件，权限 600，目录须已存在。请勿将二维码、会话文件或密钥交给转录节点。
+3. 仅在允许上传所选音轨至 Kaggle 和使用计费的 DeepSeek API 时，将 WATCH_ENABLED 设为 1，ASR_ONLY 设为 0，重新加载环境并重启协调器。首次立即读取最近 24 小时，此后每 30 分钟按上次成功读取时间扫描，额外回看 5 分钟并去重。重启后从数据库恢复。登录失效需重新扫码，读取失败时 5 分钟后重试，游标不推进。
+4. 扫描只对登录账号自己的关注视频动态生效。按关注 UID 过滤和 BV 号去重，动态流未展示的投稿可能遗漏。通过 [Re:BilibiliSponsorBlock 节点列表](https://github.com/BilibiliSponsorBlock/server_list/blob/main/data/servers.json) 中的服务只读查询 BV 哈希前缀，精确匹配 BV、CID、sponsor 和 skip。命中时跳过对应分 P，异常时留在本机重试。扫描器不提交、修改或投票。按需接口沿用客户端的社区与 AI 合并流程。
+5. 仅下载公开音轨。每批最多 64 个分 P、合计最多 24 小时、音轨总量最多 1.5 GiB，按先后串行提交私有 Kaggle 数据集与私有 GPU 脚本。每批共享一次排队和模型加载。脚本加载 SenseVoiceSmall，使用 CUDA、8 片一组和词级时间戳。对齐失败的短片使用整片边界，时间精度会下降。没有可用 GPU 时任务失败，不转给 CPU 节点。Kaggle 侧会保留私有音频、脚本、输出和日志，需按自己的保留策略清理。文件使用随机任务号，音频内容自身仍可能暴露观看偏好。
+6. 仅协调器接收转录并校验任务号、时长、时间顺序，再调用 DeepSeek。批量按整 P 一次分析，按需任务按下方的滚动窗口分析。永久保存成功结果，包含空列表。服务仅保存自己的结果，不向社区回写 AI 标记。已在 GPU 队列的分 P 再次打开时复用任务号，需等待 GPU 完成。登录态只用于 B 站账号接口，Kaggle 不接收关注列表、登录态或 DeepSeek 密钥。
+
+### 排障
+
+只读检查 SQLite 中 jobs 按 status 的计数，watch_state 为成功扫描时间，watch_pending 为待重试视频，gpu_batch 记录当前批次。gpu_wait 等待打包，gpu_running 等待 Kaggle，gpu_analyze 等待本地分析，客户端统一看到 queued。批次状态每分钟检查一次。下载失败延后 30 分钟，超过一天标为失败。社区状态不明会在下一次扫描重试。提交回执丢失时仅查询同名脚本版本 1，避免重复消耗额度。若提交明确失败且 Kaggle 中不存在该脚本，停止协调器并核实账号、额度和该批次的私有数据集后，将该批次的 stage 从 submitted 调回 data 才会重新提交。停用定时任务需关闭 WATCH_ENABLED 并重启，已提交到 Kaggle 的任务仍可能继续运行。
+
+## 接口与诊断
+
+```bash
+curl -fsS -H "Authorization: Bearer $CLIENT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"videoId":"BV1pXUrzZETB","cid":"44675957702"}' https://skip.example.com/v1/jobs
+
+curl -fsS -H "Authorization: Bearer $CLIENT_TOKEN" \
+  "https://skip.example.com/v1/jobs/$JOB_ID"
+```
+
+把首次响应的 jobId 赋给 JOB_ID。videoId 接受 BV 号或 av 加数字，CID 传字符串。单 P 可省略 CID；多 P 指定 cid 或从 1 开始的整数 page，否则返回 422 page_required。传入 CID 也会在首次解析时校验归属。仅支持公开 DASH 音轨，不传 B 站 Cookie，不请求登录权限。单个分 P 最长 2 小时，音轨不超过 128 MiB。
+
+- queued 正在排队或获取音频，transcribing 表示转录或分析中。processedMs 为已分析的连续进度，允许先返回部分片段。只有 ready 且 segments 为空才表示分析完毕未找到广告。
+- 首批连续音频达到 90 秒后分析，此后每增加约 240 秒及结束时分析一次。回看前 300 秒处理跨窗口广告。DeepSeek 使用 [JSON 输出](https://api-docs.deepseek.com/zh-cn/guides/json_mode/)，仅选首尾短句编号。程序按词级时间戳换算成 startMs、endMs。无效区间、截断或持续空响应按失败处理。
+- CPU 任务最多同时保留两个运行中的视频，待处理与运行合计上限 12 个。分片租约 90 秒，最多领取三次。未收到转录进展超过 5 分钟会失败。失败时查看 error 和服务端对应 job 日志。时间戳依赖识别质量，不识别纯画面广告，不进行视频镜头校正。
+- Android 只把 AI 片段合并到播放和进度条，保留最短片段时长、快进设置和重复跳过保护。社区结果重叠时整段忽略对应 AI 结果。
+
+## 离线测试
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+ruff check sponsor tests kaggle
+```
+
+测试使用模拟 HTTP 回执和临时 SQLite，不需要真实 API 密钥或模型权重，不产生推理费用。广告识别模式启动时必须配置真实凭证。
+
+## 仅转录模式
+
+协调器设置 `ASR_ONLY=1` 后，即使环境中存在 DeepSeek 密钥，也不会加载或调用它。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
+
+沿用 POST /v1/jobs 提交视频，GET /v1/jobs/{jobId} 查询进度。仅转录模式完成后返回 `transcribed`，用相同客户端令牌 GET /v1/jobs/{jobId}/transcript 取回 `lines`。每项的 start 和 end 为对应分 P 起点算起的毫秒数，text 为识别文字。未完成时返回 409，转录完成一小时后不可读并在下次定时清理时删除。节点令牌不能读取转录结果。此模式不向 Android 提供广告判定。
+
+转录节点可用 WORKER_ID 设置日志标识。使用双向 TLS 时，WORKER_CA 指向服务端 CA 证书，WORKER_CERT 和 WORKER_KEY 分别指向本节点的客户端证书和私钥。协调器需配置 Uvicorn 的 `--ssl-keyfile`、`--ssl-certfile`、`--ssl-ca-certs` 和 `--ssl-cert-reqs 2`。不要将私钥和令牌放进 APK、源码或分发压缩包。

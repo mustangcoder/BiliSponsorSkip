@@ -1,0 +1,290 @@
+"""协调服务只启动一个进程。下载、转录、模型请求都不在播放器请求中等待。"""
+
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from itertools import chain
+from typing import Annotated
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from .detection import Utterance, detect
+from .gpu import run_gpu
+from .media import SourceError, prepare, resolve
+from .queue import Queue
+from .watch import ScanError, community, run_watcher
+
+log = logging.getLogger("uvicorn.error")
+
+
+class RequestVideo(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    videoId: str = Field(pattern=r"^(BV[a-zA-Z0-9]{10}|av[1-9][0-9]{0,18})$")
+    cid: str | None = Field(None, pattern=r"^[1-9][0-9]{0,18}$")
+    page: int | None = Field(None, ge=1, le=10000)
+
+
+def analyze(state, job, lines, end, done):
+    # 重看最近五分钟，以覆盖上次窗口尾部还没结束的广告。只发布已经结束的区间。
+    watermark = job["processed"] - 300000
+    old = json.loads(job["segments"])
+    window = [line for line in lines if line.end > watermark]
+    fresh = detect(state.http, window, state.key, state.model)
+    for ad in fresh:
+        if not done and ad["endMs"] >= end - 2000:
+            continue
+        if not any(a["startMs"] < ad["endMs"] and ad["startMs"] < a["endMs"] for a in old):
+            old.append(ad)
+    return sorted(old, key=lambda a: a["startMs"])
+
+
+def tick(state):
+    q = state.queue
+    job = q.next_job()
+    if not job:
+        return
+    jid = job["id"]
+    stage = "media" if job["status"] == "queued" else "analysis"
+    try:
+        if stage == "media":
+            chunks = iter(prepare(state.http, job["video"], job["cid"], job["duration"] // 1000))
+            # 在开启数据库写事务前完成网络下载和解码。
+            first = next(chunks)
+            q.publish(jid, chain([first], chunks))
+            log.info("分片准备完成 job=%s", jid)
+            return
+        if job["status"] == "transcribing" and time.time() - job["updated"] > 300:
+            q.fail(jid, "worker_timeout")
+            log.error("超过五分钟未收到转录 job=%s", jid)
+            return
+        end, lines, done = q.prefix(jid)
+        if end == 0:
+            return
+        if done and not lines:
+            q.fail(jid, "no_speech")
+            return
+        if getattr(state, "asr_only", False):
+            q.update(jid, end, [], done, keep_text=True)
+            log.info("只转录 job=%s end_ms=%d done=%s", jid, end, done)
+            return
+        segments = analyze(state, job, lines, end, done)
+        q.update(jid, end, segments, done)
+        log.info("分析结果 job=%s end_ms=%d segments=%d done=%s", jid, end, len(segments), done)
+    except (
+        httpx.HTTPError,
+        SourceError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        OSError,
+        subprocess.SubprocessError,
+        StopIteration,
+        sqlite3.Error,
+    ) as exc:
+        # 异常对象可能含带签名的音轨 URL 或模型返回内容，日志只记类型和状态码。
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        log.error("任务失败 job=%s stage=%s type=%s http=%s", jid, stage, type(exc).__name__, status)
+        q.fail(jid, str(exc) if isinstance(exc, SourceError) else stage + "_failed")
+
+
+def create_app(*, schedule=True):
+    app_key = os.environ["CLIENT_TOKEN"]
+    worker_key = os.environ["WORKER_TOKEN"]
+    asr_only = os.environ.get("ASR_ONLY") == "1"
+    key = "" if asr_only else os.environ["DEEPSEEK_API_KEY"].strip()
+    if (
+        (not asr_only and not key)
+        or not all(
+            24 <= len(t) <= 256 and t.isascii() and t.isprintable() and " " not in t
+            for t in (app_key, worker_key)
+        )
+        or len({app_key, worker_key, key}) != 3
+    ):
+        raise ValueError("需配置三个不同的凭证，客户端和转录节点令牌至少 24 位")
+
+    check_community = os.environ.get("COMMUNITY_FIRST") == "1" and not asr_only
+    watch = os.environ.get("WATCH_ENABLED") == "1" and not asr_only
+    if watch:
+        uid = os.environ["WATCH_UID"]
+        session_file = os.environ["WATCH_SESSION_FILE"]
+        owner = os.environ["WATCH_KAGGLE_OWNER"]
+        if not uid.isdecimal() or not re.fullmatch("[a-z0-9_-]+", owner) or not session_file:
+            raise ValueError("关注扫描配置无效")
+
+    @asynccontextmanager
+    async def lifespan(app):
+        stop = threading.Event()
+
+        def loop():
+            expire_at = 0
+            while not stop.wait(0.5):
+                try:
+                    if time.monotonic() >= expire_at:
+                        app.state.queue.expire()
+                        expire_at = time.monotonic() + 3600
+                    tick(app.state)
+                except Exception:
+                    log.exception("调度失败")
+                    stop.wait(3)
+
+        thread = threading.Thread(target=loop, daemon=True)
+        if schedule:
+            thread.start()
+            if watch:
+                scanning = threading.Event()
+                scanning.set()
+                watcher = threading.Thread(
+                    target=run_watcher, args=(app.state.queue, stop, uid, session_file, scanning), daemon=True
+                )
+                dispatcher = threading.Thread(
+                    target=run_gpu, args=(app.state.queue, stop, owner, scanning), daemon=True
+                )
+                watcher.start()
+                dispatcher.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            if schedule:
+                thread.join(timeout=3)
+                if watch:
+                    watcher.join(timeout=3)
+                    dispatcher.join(timeout=3)
+            app.state.http.close()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    state = app.state
+    state.http = httpx.Client(
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        }
+    )
+    state.asr_only = asr_only
+    state.key = key
+    state.model = os.environ.get("DEEPSEEK_MODEL", "deepseek-flash")
+    # 两种模式不共享缓存，防止只转录任务被误判为无广告。
+    db_path = os.environ.get("DB_PATH", "jobs.sqlite3")
+    state.queue = Queue(db_path + ".asr.sqlite3" if asr_only else db_path)
+
+    def auth(token):
+        def check(authorization: str = Header("")):
+            if not secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode()):
+                raise HTTPException(401, "unauthorized")
+
+        return [Depends(check)]
+
+    @app.get("/health")
+    def health():
+        return {"ok": True}
+
+    @app.post("/v1/jobs", dependencies=auth(app_key))
+    def submit(req: RequestVideo):
+        if req.cid and req.page is None:
+            cached = state.queue.cached(req.videoId, req.cid)
+            if cached:
+                return cached
+        try:
+            cid, duration = resolve(state.http, req.videoId, req.cid, req.page)
+            if check_community and req.videoId.startswith("BV"):
+                cached = state.queue.cached(req.videoId, cid)
+                if cached:
+                    return cached
+                hits = community(state.http, req.videoId).get(cid, [])
+                if hits:
+                    segments = []
+                    for hit in sorted(hits, key=lambda x: x["startMs"]):
+                        if not 0 <= hit["startMs"] < hit["endMs"] <= duration * 1000 + 2000:
+                            raise ScanError("社区时间无效")
+                        if segments and hit["startMs"] < segments[-1]["endMs"]:
+                            segments[-1]["endMs"] = max(segments[-1]["endMs"], hit["endMs"])
+                        else:
+                            segments.append(hit)
+                    length = max(duration * 1000, segments[-1]["endMs"])
+                    return {
+                        "jobId": secrets.token_hex(16),
+                        "videoId": req.videoId,
+                        "cid": cid,
+                        "status": "ready",
+                        "source": "community",
+                        "segments": segments,
+                        "durationMs": length,
+                        "processedMs": length,
+                        "error": None,
+                    }
+            return state.queue.submit(req.videoId, cid, duration)
+        except ScanError as exc:
+            raise HTTPException(503, "community_unavailable") from exc
+        except SourceError as exc:
+            raise HTTPException(502 if str(exc) == "bilibili_error" else 422, str(exc)) from exc
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            log.warning("解析分 P 失败 type=%s", type(exc).__name__)
+            raise HTTPException(502, "resolve_failed") from exc
+        except OverflowError as exc:
+            raise HTTPException(429, "queue_full") from exc
+
+    @app.get("/v1/jobs/{job}", dependencies=auth(app_key))
+    def result(job: str):
+        row = state.queue.get(job)
+        if not row:
+            raise HTTPException(404, "unknown_job")
+        return row
+
+    if asr_only:
+
+        @app.get("/v1/jobs/{job}/transcript", dependencies=auth(app_key))
+        def transcript(job: str):
+            row = state.queue.get(job)
+            if not row:
+                raise HTTPException(404, "unknown_job")
+            if row["status"] != "transcribed":
+                raise HTTPException(409, "transcript_unavailable")
+            end, lines, done = state.queue.prefix(job)
+            if not done or end != row["durationMs"]:
+                raise HTTPException(409, "transcript_unavailable")
+            return {"jobId": job, "lines": lines}
+
+    @app.post("/internal/claim", dependencies=auth(worker_key))
+    def claim(x_worker: str = Header("worker", pattern=r"^[A-Za-z0-9_.-]{1,48}$")):
+        part = state.queue.claim(time.time())
+        if part is None:
+            return Response(status_code=204)
+        log.info(
+            "claim job=%s worker=%s start=%d ms=%d epoch=%.3f",
+            part["job"],
+            x_worker,
+            part["start"],
+            part["duration"],
+            time.time(),
+        )
+        return Response(
+            part["audio"],
+            media_type="application/octet-stream",
+            headers={
+                "X-Lease": part["lease"],
+                "X-Duration-Ms": str(part["duration"]),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/internal/complete/{lease}", dependencies=auth(worker_key), status_code=204)
+    def complete(lease: str, lines: Annotated[list[Utterance], Field(max_length=512)]):
+        try:
+            accepted = state.queue.complete(lease, lines, time.time())
+        except ValueError as exc:
+            raise HTTPException(422, "invalid_timestamps") from exc
+        if not accepted:
+            raise HTTPException(409, "expired_lease")
+        return Response(status_code=204)
+
+    return app

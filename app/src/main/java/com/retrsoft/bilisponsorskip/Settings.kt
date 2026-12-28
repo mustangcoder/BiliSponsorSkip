@@ -88,6 +88,7 @@ internal class SettingsRepository(
     private val application: Application,
     val moduleApkPath: String?,
 ) {
+    val ai = AiSettings(application)
     private val preferences = XSharedPreferences(MODULE_PACKAGE)
     private val mirrorPreferences = application.getSharedPreferences(MIRROR_PREFERENCES, Context.MODE_PRIVATE)
 

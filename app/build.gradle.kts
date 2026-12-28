@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,7 +20,18 @@ val hasReleaseSigning = listOf(
     releaseKeyPassword,
 ).all { !it.isNullOrBlank() }
 
+val personalBuild = providers.environmentVariable("BSS_PRIVATE_BUILD").orNull == "1"
+val pairingDir = rootProject.file("server/.cluster")
+val aiUrl = if (personalBuild) pairingDir.resolve("mobile.url").readText().trim() else ""
+val aiInvite = if (personalBuild) pairingDir.resolve("enroll.token").readText().trim() else ""
+val aiCa = if (personalBuild) Base64.getEncoder().encodeToString(pairingDir.resolve("ca.crt").readBytes()) else ""
+if (personalBuild) {
+    require(aiUrl.matches(Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?")))
+    require(aiInvite.matches(Regex("[a-f0-9]{64}")))
+}
+
 android {
+    buildFeatures { buildConfig = true }
     namespace = "com.retrsoft.bilisponsorskip"
     compileSdk = 35
 
@@ -28,6 +41,9 @@ android {
 
     defaultConfig {
         applicationId = "com.retrsoft.bilisponsorskip"
+        buildConfigField("String", "AI_URL", "\"$aiUrl\"")
+        buildConfigField("String", "AI_INVITE", "\"$aiInvite\"")
+        buildConfigField("String", "AI_CA", "\"$aiCa\"")
         minSdk = 24
         targetSdk = 35
         versionCode = releaseVersionCode ?: 6

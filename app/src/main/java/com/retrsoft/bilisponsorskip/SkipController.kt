@@ -48,6 +48,7 @@ internal class SkipController(
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeVideo = AtomicReference<VideoKey?>()
+    private val ai = AiFeed(::notifyUiStateChanged)
     private val segmentCache = ConcurrentHashMap<VideoKey, VideoSegments>()
     private val loading = ConcurrentHashMap.newKeySet<VideoKey>()
     private val retryAfter = ConcurrentHashMap<VideoKey, Long>()
@@ -109,8 +110,17 @@ internal class SkipController(
 
     init {
         if (!cacheEnabled) responseCache.clear()
+        settings.ai.changed = {
+            ai.clear()
+            clearManualSkipNotice()
+            notifyUiStateChanged()
+        }
         settings.onSettingsChanged = {
             val updated = settings.current
+            if (!updated.enabled || updated.categoryMode("sponsor") == CategoryMode.DISABLED) {
+                ai.clear()
+                clearManualSkipNotice()
+            }
             val serverChanged = configuredServer != updated.serverUrl
             val epochChanged = appliedCacheEpoch != updated.cacheEpoch
             val cacheJustDisabled = cacheEnabled && !updated.cacheEnabled
@@ -159,6 +169,7 @@ internal class SkipController(
             restoreMutedPlayback("视频已切换")
             if (!preferences.cacheEnabled) segmentCache.clear()
             activeVideo.set(next)
+            ai.clear()
             durationMs = 0
             currentPositionMs = 0
             lastCheckAt = 0L
@@ -205,6 +216,7 @@ internal class SkipController(
         muteGuard.clear()
         pointJumpGuardKey = null
         val previous = activeVideo.getAndSet(null) ?: return
+        ai.clear()
         durationMs = 0
         currentPositionMs = 0
         lastCheckAt = 0L
@@ -235,7 +247,7 @@ internal class SkipController(
         val video = activeVideo.get()
         val preferences = settings.current
         val segments = if (video != null && preferences.enabled) {
-            cachedSegments(video)?.activeBy(preferences).orEmpty()
+            playbackSegments(video, preferences)
         } else {
             emptyList()
         }
@@ -303,6 +315,7 @@ internal class SkipController(
         val validationError = when {
             key == null -> "当前视频信息尚未就绪"
             !Identity.isValid(preferences.userId) -> "请先在模块设置中填写至少 32 位的提交者 ID"
+            segment.isAi -> "AI 片段不能提交社区投票"
             segment.uuid.isBlank() -> "该片段没有可投票的 ID"
             type !in 0..1 -> "投票类型无效"
             else -> null
@@ -390,11 +403,12 @@ internal class SkipController(
             restoreMutedPlayback("模块已关闭")
             return
         }
-        val segments = cachedSegments(key)?.activeBy(preferences) ?: run {
-            restoreMutedPlayback("片段数据不可用")
-            ensureLoaded(key)
-            return
+        val community = cachedSegments(key)
+        if (community == null) ensureLoaded(key)
+        if (settings.ai.config.active && preferences.categoryMode("sponsor") != CategoryMode.DISABLED) {
+            ai.poll(key, settings.ai.config, now)
         }
+        val segments = playbackSegments(key, preferences, community.orEmpty())
         val autoPoint = selectUpcomingPoint(
             segments,
             positionMs,
@@ -449,6 +463,8 @@ internal class SkipController(
                 reportPlayerFailure("播放器实例", detail = "已进入片段，但播放器引用为空")
                 return
             }
+            if (activeVideo.get() != key || !settings.current.enabled) return
+            if (autoSkipSegment.isAi && autoSkipSegment !in playbackSegments(key, settings.current)) return
             if (!skipGuard.tryAcquire(autoSkipSegment.uuid, autoSkipSegment.startMs, autoSkipSegment.endMs)) return
             // Set the cooldown before invoking the player: seek may synchronously report progress.
             suppressUntil = now + SEEK_COOLDOWN_MS
@@ -458,7 +474,7 @@ internal class SkipController(
                 recordLocalSkip((autoSkipSegment.endMs - positionMs).coerceAtLeast(0))
                 if (preferences.notifySkipped) {
                     val durationSeconds = ((autoSkipSegment.endMs - autoSkipSegment.startMs) / 1000.0).toInt().coerceAtLeast(1)
-                    showToast("已跳过：${autoSkipSegment.category.categoryLabel()}（约 ${durationSeconds} 秒）")
+                    showToast("已跳过：${autoSkipSegment.playbackLabel()}（约 ${durationSeconds} 秒）")
                 }
             }
             return
@@ -604,6 +620,20 @@ internal class SkipController(
         }
     }
 
+    // 新版 TTL 缓存、刷新和投票只处理社区片段。AI 结果只混入当前分 P 的播放视图。
+    private fun playbackSegments(
+        key: VideoKey,
+        preferences: SettingsSnapshot,
+        community: List<SponsorBlockClient.Segment> = cachedSegments(key).orEmpty(),
+    ): List<SponsorBlockClient.Segment> {
+        val candidates = if (settings.ai.config.active) {
+            ai.segments(key).filter { durationMs <= 0 || it.endMs <= durationMs }
+        } else {
+            emptyList()
+        }
+        return combineSegments(community, candidates).activeBy(preferences)
+    }
+
     private fun showManualSegmentNotice(
         key: VideoKey,
         segment: SponsorBlockClient.Segment,
@@ -612,7 +642,7 @@ internal class SkipController(
         if (activeManualNoticeKey == noticeKey) return
         clearManualSkipNotice()
         activeManualNoticeKey = noticeKey
-        val label = segment.category.categoryLabel()
+        val label = segment.playbackLabel()
         val isMute = segment.actionType == SponsorBlockClient.ACTION_MUTE
         val shown = playerNotice?.showAction(
             message = if (isMute) "要静音${label}片段吗？" else "${label}片段",
@@ -634,13 +664,14 @@ internal class SkipController(
         }
         if (!shown) {
             Log.e("interactive player notice unavailable for manual segment: ${segment.category}/${segment.actionType}")
-            showToast(if (isMute) "检测到可手动静音的${label}片段" else "检测到可手动跳过的${label}片段")
+            showToast(if (isMute) "检测到可手动静音的${label}片段" else "检测到${label}片段，可手动跳过")
         }
     }
 
     private fun skipManualSegment(key: VideoKey, segment: SponsorBlockClient.Segment) {
         mainHandler.post {
             if (activeVideo.get() != key || currentPositionMs !in segment.startMs until segment.endMs) return@post
+            if (!settings.current.enabled || (segment.isAi && segment !in playbackSegments(key, settings.current))) return@post
             val player = playerRef?.get() ?: run {
                 reportPlayerFailure("播放器实例", detail = "手动跳过时播放器引用为空")
                 return@post
@@ -655,7 +686,7 @@ internal class SkipController(
                 Log.d("manually skipped ${segment.startMs}..${segment.endMs} (${segment.uuid})")
                 if (settings.current.notifySkipped) {
                     val durationSeconds = ((segment.endMs - segment.startMs) / 1000.0).toInt().coerceAtLeast(1)
-                    showToast("已手动跳过：${segment.category.categoryLabel()}（约 ${durationSeconds} 秒）")
+                    showToast("已手动跳过：${segment.playbackLabel()}（约 ${durationSeconds} 秒）")
                 }
             }
             activeManualNoticeKey = null
@@ -1044,3 +1075,6 @@ internal fun segmentEnteredContinuously(
 private const val MAX_CONTINUOUS_PLAYBACK_RATE = 3L
 private const val CONTINUOUS_PLAYBACK_TOLERANCE_MS = 750L
 private const val MAX_CONTINUOUS_SAMPLE_GAP_MS = 5_000L
+
+internal fun SponsorBlockClient.Segment.playbackLabel(): String =
+    if (isAi) "AI 标记的${category.categoryLabel()}" else category.categoryLabel()

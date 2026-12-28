@@ -40,6 +40,7 @@ internal class SponsorBlockClient(
         val category: String,
         val votes: Int = 0,
         val actionType: String = ACTION_SKIP,
+        val isAi: Boolean = false,
     )
 
     data class MutationResult(
