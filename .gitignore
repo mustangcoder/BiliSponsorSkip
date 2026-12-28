@@ -13,3 +13,5 @@ release-secrets.txt
 dist/
 artifacts/
 tools/
+.workbuddy/
+.codegraph/

@@ -27,6 +27,10 @@ class SettingsSyncReceiver : BroadcastReceiver() {
             Log.e("failed to persist settings received from embedded Bili page")
             return
         }
+        LauncherIconController.apply(
+            context,
+            values.getBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, false),
+        )
 
         SettingsContract.TARGET_PACKAGES.forEach { targetPackage ->
             context.sendBroadcast(
@@ -51,6 +55,7 @@ class SettingsSyncReceiver : BroadcastReceiver() {
         val preferences = PreferenceManager.getDefaultSharedPreferences(context)
         val defaults = SettingsSnapshot()
         val snapshot = defaults.copy(
+            serverUrl = ServerConnection.resolve(preferences.getString(SettingsContract.KEY_SERVER_URL, defaults.serverUrl).orEmpty()),
             enabled = preferences.getBoolean(SettingsContract.KEY_ENABLED, defaults.enabled),
             notifyFound = preferences.getBoolean(SettingsContract.KEY_NOTIFY_FOUND, defaults.notifyFound),
             notifySkipped = preferences.getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, defaults.notifySkipped),
@@ -59,11 +64,16 @@ class SettingsSyncReceiver : BroadcastReceiver() {
                 defaults.notifyFetchFailure,
             ),
             showTitleLabel = preferences.getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, defaults.showTitleLabel),
+            thumbnailLabels = preferences.getBoolean(
+                SettingsContract.KEY_THUMBNAIL_LABELS,
+                defaults.thumbnailLabels,
+            ),
             showProgressMarkers = preferences.getBoolean(
                 SettingsContract.KEY_SHOW_PROGRESS_MARKERS,
                 defaults.showProgressMarkers,
             ),
             skipOnSeek = preferences.getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, defaults.skipOnSeek),
+            muteSegments = preferences.getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, defaults.muteSegments),
             minDurationSeconds = preferences.getString(SettingsContract.KEY_MIN_DURATION, "0")
                 ?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
             showSubmissionButton = preferences.getBoolean(
@@ -118,6 +128,13 @@ class SettingsSyncReceiver : BroadcastReceiver() {
                 SettingsContract.KEY_DISABLE_ANALYTICS_REPORTING,
                 defaults.disableAnalyticsReporting,
             ),
+            hideLauncherIcon = preferences.getBoolean(
+                SettingsContract.KEY_HIDE_LAUNCHER_ICON,
+                defaults.hideLauncherIcon,
+            ),
+            cacheEnabled = preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, defaults.cacheEnabled),
+            cacheEpoch = preferences.getString(SettingsContract.KEY_CACHE_EPOCH, defaults.cacheEpoch)
+                .orEmpty().trim().ifBlank { "0" },
             username = preferences.getString(SettingsContract.KEY_USERNAME, defaults.username).orEmpty().trim(),
             userId = preferences.getString(SettingsContract.KEY_USER_ID, defaults.userId).orEmpty().trim(),
             categoryColors = SettingsContract.CATEGORIES.mapNotNull { category ->

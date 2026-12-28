@@ -13,6 +13,8 @@ import android.os.Handler
 import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.Editable
+import android.text.TextWatcher
 import android.text.style.ReplacementSpan
 import android.view.View
 import android.view.ViewGroup
@@ -31,14 +33,14 @@ internal class PlayerUiInjector(
     private val controller: SkipController,
 ) {
     private data class TitleState(
-        val originalDrawables: Array<Drawable?>,
         val originalDrawablePadding: Int,
         val drawable: TitleLabelDrawable?,
-        val originalText: CharSequence?,
         val inlineSpan: TitleLabelSpan?,
         val video: SkipController.VideoKey,
         val label: String,
         val color: Int,
+        val textWatcher: TextWatcher,
+        val attachListener: View.OnAttachStateChangeListener,
     )
 
     private data class MarkerState(
@@ -51,6 +53,7 @@ internal class PlayerUiInjector(
     private val titleStates = WeakHashMap<TextView, TitleState>()
     private val markerStates = WeakHashMap<View, MarkerState>()
     private val loggedProgressClasses = mutableSetOf<String>()
+    private val reportedStoryBindings = mutableSetOf<String>()
 
     private var cachedTitleVideo: SkipController.VideoKey? = null
     private var cachedVideoTitle: String? = null
@@ -58,6 +61,7 @@ internal class PlayerUiInjector(
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var immediateRenderScheduled = false
     private var suppressExpandableTitleHook = false
+    private var hostTitleUpdateDepth = 0
 
     @Volatile
     private var resumedActivity: WeakReference<Activity>? = null
@@ -86,7 +90,15 @@ internal class PlayerUiInjector(
     private fun installExpandableTitleHook() {
         val titleClass = runCatching {
             application.classLoader.loadClass(EXPANDABLE_TITLE_CLASS)
-        }.onFailure { Log.e("failed to resolve expandable video title", it) }.getOrNull() ?: return
+        }.onFailure { Log.e("failed to resolve expandable video title", it) }.getOrNull()
+        if (titleClass == null) {
+            HookHealthRuntime.report(
+                HookHealthItem.TITLE_TEXT_HOOK,
+                false,
+                "未找到可展开标题类 $EXPANDABLE_TITLE_CLASS",
+            )
+            return
+        }
         XposedBridge.hookAllMethods(titleClass, "setText", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (suppressExpandableTitleHook || param.args.size < 2) return
@@ -96,12 +108,24 @@ internal class PlayerUiInjector(
                 // The host may be rebinding this view to another video. Only render() may
                 // decorate, so every span has tracked ownership and can be removed on exit.
                 param.args[0] = stripInlineTitleLabels(text)
+                hostTitleUpdateDepth++
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!suppressExpandableTitleHook) requestImmediateRender()
+                if (suppressExpandableTitleHook || hostTitleUpdateDepth <= 0) return
+                hostTitleUpdateDepth--
+                if (hostTitleUpdateDepth != 0) return
+                val title = param.thisObject as? TextView ?: return
+                // Reattach the owned badge in the same call stack as the host's setText. Posting
+                // to the next frame leaves one undecorated frame visible on expand/collapse.
+                if (!reapplyInlineTitleNow(title)) requestImmediateRender()
             }
         })
+        HookHealthRuntime.report(
+            HookHealthItem.TITLE_TEXT_HOOK,
+            true,
+            "$EXPANDABLE_TITLE_CLASS.setText",
+        )
         Log.d("expandable title text hook installed")
     }
 
@@ -130,9 +154,10 @@ internal class PlayerUiInjector(
 
     private fun renderTitleLabel(activity: Activity, snapshot: SkipController.UiSnapshot) {
         val video = snapshot.video ?: return
-        // Title badges describe promotion, rather than every skippable segment type.
-        // Keep sponsor first regardless of the segments' chronological order.
-        val categories = listOf("sponsor", "selfpromo").filter { category ->
+        // Title badges describe promotion and whole-video labels, rather than every segment type.
+        // Keep sponsor first regardless of the segments' chronological order; exclusive access is
+        // the upstream full-video-only category and appears as a title tag without becoming an interval.
+        val categories = listOf("sponsor", "selfpromo", "exclusive_access").filter { category ->
             snapshot.segments.any { it.category == category }
         }
         if (categories.isEmpty()) {
@@ -175,6 +200,19 @@ internal class PlayerUiInjector(
                     (!expectedTitle.isNullOrBlank() &&
                         view.contentDescription?.toString()?.normalizedTitle() == expectedTitle)
             }
+            .filter { view ->
+                if (view.javaClass.name !in STORY_TITLE_CLASSES) return@filter true
+                val bound = resolveStoryTitleIdentity(
+                    view,
+                    requireActive = view.javaClass.name == STORY_TITLE_CLASS,
+                ) { detail ->
+                    val diagnostic = "${view.javaClass.name}: $detail"
+                    if (reportedStoryBindings.add(diagnostic)) {
+                        Log.d("story title binding unsupported or ambiguous: $diagnostic")
+                    }
+                }
+                bound?.bvid == video.bvid && bound.cid == video.cid
+            }
             .toSet()
         if (titleTargets.isEmpty()) {
             clearTitleLabels()
@@ -215,23 +253,6 @@ internal class PlayerUiInjector(
             isTitleStateApplied(title, existingState)
         ) return
 
-        if (existingState?.video == video && existingState.label == label && existingState.color == color) {
-            if (useInlineSpan) {
-                restoreTitle(title)
-                applyInlineTitleLabel(title, video, label, category)
-            } else {
-                title.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                    existingState.drawable,
-                    existingState.originalDrawables[1],
-                    existingState.originalDrawables[2],
-                    existingState.originalDrawables[3],
-                )
-                title.compoundDrawablePadding = existingState.originalDrawablePadding +
-                    (TITLE_DRAWABLE_GAP_DP * title.resources.displayMetrics.density).toInt()
-            }
-            return
-        }
-
         restoreTitle(title)
         if (useInlineSpan) {
             applyInlineTitleLabel(title, video, label, category)
@@ -267,7 +288,7 @@ internal class PlayerUiInjector(
         val originalText = stripInlineTitleLabels(title.text)
         suppressExpandableTitleHook = true
         try {
-            title.text = decorateInlineText(title, originalText, label, category)
+            title.text = decorateInlineText(title, originalText, label, categoryColor(category, preview = true))
         } finally {
             suppressExpandableTitleHook = false
         }
@@ -277,14 +298,14 @@ internal class PlayerUiInjector(
             ?.firstOrNull()
             ?: return
         titleStates[title] = TitleState(
-            originalDrawables = title.compoundDrawablesRelative.copyOf(),
             originalDrawablePadding = title.compoundDrawablePadding,
             drawable = null,
-            originalText = originalText,
             inlineSpan = appliedSpan,
             video = video,
             label = label,
             color = categoryColor(category, preview = true),
+            textWatcher = watchTitleText(title),
+            attachListener = watchTitleAttachment(title),
         )
     }
 
@@ -294,7 +315,7 @@ internal class PlayerUiInjector(
         label: String,
         category: String,
     ) {
-        val originalDrawables = title.compoundDrawablesRelative.copyOf()
+        val originalDrawables = title.compoundDrawablesRelative.map(::unwrapTitleDrawable).toTypedArray()
         val drawable = TitleLabelDrawable(
             host = title,
             label = label,
@@ -311,16 +332,42 @@ internal class PlayerUiInjector(
         title.compoundDrawablePadding = originalPadding +
             (TITLE_DRAWABLE_GAP_DP * title.resources.displayMetrics.density).toInt()
         titleStates[title] = TitleState(
-            originalDrawables = originalDrawables,
             originalDrawablePadding = originalPadding,
             drawable = drawable,
-            originalText = null,
             inlineSpan = null,
             video = video,
             label = label,
             color = categoryColor(category, preview = true),
+            textWatcher = watchTitleText(title),
+            attachListener = watchTitleAttachment(title),
         )
     }
+
+    private fun watchTitleText(title: TextView): TextWatcher {
+        val host = WeakReference(title)
+        return object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(text: Editable?) {
+                if (suppressExpandableTitleHook || hostTitleUpdateDepth > 0) return
+                // setText does not clear compound drawables when a recycled Story title is rebound.
+                host.get()?.let(::restoreTitle)
+                requestImmediateRender()
+            }
+        }.also(title::addTextChangedListener)
+    }
+
+    private fun watchTitleAttachment(title: TextView): View.OnAttachStateChangeListener {
+        return object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = requestImmediateRender()
+            override fun onViewDetachedFromWindow(view: View) {
+                (view as? TextView)?.let(::restoreTitle)
+            }
+        }.also(title::addOnAttachStateChangeListener)
+    }
+
+    private fun unwrapTitleDrawable(drawable: Drawable?): Drawable? =
+        if (drawable is TitleLabelDrawable) unwrapTitleDrawable(drawable.leadingDrawable) else drawable
 
     private fun isVideoTitle(view: TextView): Boolean {
         if (!view.isShown || view.text.isBlank()) return false
@@ -338,7 +385,7 @@ internal class PlayerUiInjector(
         title: TextView,
         text: CharSequence,
         label: String,
-        category: String,
+        color: Int,
     ): CharSequence {
         val cleanText = stripInlineTitleLabels(text)
         // Activity videos reserve their leading badge inside the title with whitespace/a span.
@@ -351,12 +398,36 @@ internal class PlayerUiInjector(
             insert(insertionIndex, INLINE_LABEL_PLACEHOLDER)
         }
         decoratedText.setSpan(
-            TitleLabelSpan(title, label, categoryColor(category, preview = true)),
+            TitleLabelSpan(title, label, color),
             insertionIndex,
             insertionIndex + INLINE_LABEL_PLACEHOLDER.length,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
         )
         return decoratedText
+    }
+
+    /**
+     * Keeps the existing TextView watchers/state and replaces only the owned inline span.
+     * Called synchronously after the host's ExpandableTextView.setText so expand/collapse never
+     * paints an intermediate frame without the category pill.
+     */
+    private fun reapplyInlineTitleNow(title: TextView): Boolean {
+        val state = titleStates[title] ?: return false
+        if (state.inlineSpan == null) return true
+        val snapshot = controller.uiSnapshot()
+        if (!snapshot.showTitleLabel || snapshot.video != state.video) return false
+        val cleanText = stripInlineTitleLabels(title.text)
+        if (cleanText.isBlank()) return false
+        suppressExpandableTitleHook = true
+        try {
+            title.text = decorateInlineText(title, cleanText, state.label, state.color)
+        } finally {
+            suppressExpandableTitleHook = false
+        }
+        val applied = title.text as? Spanned ?: return false
+        val appliedSpan = applied.getSpans(0, applied.length, TitleLabelSpan::class.java).firstOrNull() ?: return false
+        titleStates[title] = state.copy(inlineSpan = appliedSpan)
+        return true
     }
 
     private fun stripInlineTitleLabels(text: CharSequence): CharSequence {
@@ -557,26 +628,32 @@ internal class PlayerUiInjector(
 
     private fun restoreTitle(view: TextView) {
         val state = titleStates.remove(view) ?: return
+        view.removeTextChangedListener(state.textWatcher)
+        view.removeOnAttachStateChangeListener(state.attachListener)
         state.inlineSpan?.let {
             if (isTitleStateApplied(view, state)) {
                 suppressExpandableTitleHook = true
                 try {
-                    view.text = state.originalText
+                    // Keep the host's latest title and spans if it edited/reused our text.
+                    view.text = stripInlineTitleLabels(view.text)
                 } finally {
                     suppressExpandableTitleHook = false
                 }
             }
             return
         }
-        if (view.compoundDrawablesRelative[0] === state.drawable) {
+        val current = view.compoundDrawablesRelative
+        val clean = current.map(::unwrapTitleDrawable)
+        if (current.indices.any { current[it] !== clean[it] }) {
             view.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                state.originalDrawables[0],
-                state.originalDrawables[1],
-                state.originalDrawables[2],
-                state.originalDrawables[3],
+                clean[0], clean[1], clean[2], clean[3],
             )
         }
-        view.compoundDrawablePadding = state.originalDrawablePadding
+        val injectedPadding = state.originalDrawablePadding +
+            (TITLE_DRAWABLE_GAP_DP * view.resources.displayMetrics.density).toInt()
+        if (view.compoundDrawablePadding == injectedPadding) {
+            view.compoundDrawablePadding = state.originalDrawablePadding
+        }
     }
 
     private fun removeProgressMarkersExcept(keep: Set<View>) {
@@ -738,7 +815,7 @@ internal class PlayerUiInjector(
         host: TextView,
         private val label: String,
         private val backgroundColor: Int,
-        private val leadingDrawable: Drawable?,
+        val leadingDrawable: Drawable?,
     ) : Drawable() {
         private val density = host.resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -808,6 +885,7 @@ internal class PlayerUiInjector(
 
         fun update(segments: List<SponsorBlockClient.Segment>, durationMs: Int) {
             val updatedMarkers = segments
+                .filter { it.actionType != SponsorBlockClient.ACTION_FULL }
                 .sortedByDescending { it.endMs - it.startMs }
                 .map { segment ->
                     Marker(
@@ -913,6 +991,11 @@ internal class PlayerUiInjector(
             "com.bilibili.playerbizcommon.widget.control.HighEnergySeekWidget"
         const val PLAYER_SEEK_PACKAGE_PREFIX = "com.bilibili.playerbizcommonv2.widget.seek."
         const val STORY_SEEK_BAR_CLASS = "com.bilibili.video.story.view.StorySeekBar"
+        const val STORY_TITLE_CLASS = "com.bilibili.video.story.action.widget.StoryTitleWidget"
+        val STORY_TITLE_CLASSES = setOf(
+            STORY_TITLE_CLASS,
+            "com.bilibili.video.story.action.widget.StoryLandscapeTitleWidget",
+        )
         val PLAYER_TITLE_CLASSES = setOf(
             "com.bilibili.app.gemini.player.widget.base.GeminiPlayerTitleWidget",
             "com.bilibili.playerbizcommon.widget.control.PlayerTitleWidget",

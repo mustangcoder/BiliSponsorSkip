@@ -14,6 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal data class ResolvedVideoIdentity(val bvid: String, val cid: String)
 
+internal fun storyStopOwnsIdentity(isActive: Boolean, isPaused: Boolean): Boolean = isActive || isPaused
+
 internal fun resolveVideoIdentity(bvid: String?, aid: Long?, cid: Long?): ResolvedVideoIdentity? {
     val cleanCid = cid?.takeIf { it > 0 } ?: return null
     val cleanBvid = bvid?.trim()?.takeIf { it.startsWith("BV") }
@@ -43,7 +45,10 @@ internal class VideoIdentityHook(
             pausedStoryWidget = activeStoryWidget
             activeStoryWidget = null
             requestGeneration.incrementAndGet()
-            controller.clearVideo("story activity paused")
+            // Entering a floating/background player pauses the Story Activity while the same
+            // player keeps reporting progress. Keep the active identity until the Story widget
+            // actually stops; onActivityResumed reactivates it when the Story returns to front.
+            Log.d("story activity paused; keeping active video for background playback")
         }
         if (resumedDetailActivity?.get() === activity) resumedDetailActivity = null
         if (activity.javaClass.name !in DETAIL_ACTIVITY_CLASSES || activeStoryWidget?.get() != null) return
@@ -61,7 +66,7 @@ internal class VideoIdentityHook(
         resumedDetailActivity = WeakReference(activity)
         // Returning from Story to an existing details page does not necessarily send a request.
         // Restore only that page's own identity, and only if no newer identity is available.
-        if (activeStoryWidget?.get() != null) return
+        if (activeStoryWidget?.get() != null || pausedStoryWidget?.get() != null) return
         controller.currentVideo()?.let {
             synchronized(detailVideos) { detailVideos[activity] = it }
             return
@@ -94,6 +99,7 @@ internal class VideoIdentityHook(
     fun install() {
         val installed = mutableListOf<String>()
         installPlayerUniteHooks()?.let(installed::add)
+        installModernDetailIdentityHook()?.let(installed::add)
         installLegacyVideoDetailHook()?.let(installed::add)
         installLegacyVideoDetailCallbacks()?.let(installed::add)
         installLegacyVideoPageHooks()?.let(installed::add)
@@ -103,6 +109,64 @@ internal class VideoIdentityHook(
             error("no supported video identity path found")
         }
         Log.d("video identity hooks installed: ${installed.joinToString()}")
+        val playerUnite = installed.firstOrNull { it.startsWith("player-unite(") }
+        HookHealthRuntime.report(
+            HookHealthItem.IDENTITY_PLAYER_UNITE,
+            playerUnite != null,
+            playerUnite ?: "未找到 PlayerMoss executePlayViewUnite/playViewUnite",
+        )
+        val detailPaths = installed.filter {
+            it.startsWith("modern-detail-") ||
+                it.startsWith("legacy-detail") || it.startsWith("legacy-pages") || it.startsWith("legacy-source")
+        }
+        HookHealthRuntime.report(
+            HookHealthItem.IDENTITY_DETAIL_PAGES,
+            detailPaths.isNotEmpty(),
+            detailPaths.joinToString().ifEmpty { "未找到现代或旧版详情、分P或播放源身份回调" },
+        )
+        val story = installed.firstOrNull { it.startsWith("story-lifecycle(") }
+        HookHealthRuntime.report(
+            HookHealthItem.IDENTITY_STORY,
+            story != null,
+            story ?: "未找到可唯一匹配的 StoryTitleWidget 绑定/onStart/onStop 方法",
+        )
+    }
+
+    /**
+     * White 6.11 and Pink 9.25 moved detail/page switching to BusinessScopeDriverImpl's
+     * (scope, ..., boolean, int) method. Both versions contain the same scope model, but R8's
+     * method and field names differ:
+     * - White 6.11: f(...) with c=aid, d=bvid, e=cid
+     * - Pink 9.25: h(...) with b=aid, c=bvid, d=cid
+     * Normal recommendation opens provide aid+cid; deep links provide BVID. PlayerMoss remains
+     * the response-side confirmation. Match the stable shape, not either renamed method.
+     */
+    private fun installModernDetailIdentityHook(): String? {
+        val scopeClass = XposedHelpers.findClassIfExists(
+            "com.bilibili.ship.theseus.detail.BusinessScopeDriverImpl",
+            classLoader,
+        ) ?: return null
+        val scopeMethod = scopeClass.declaredMethods.singleOrNull { method ->
+            !Modifier.isStatic(method.modifiers) &&
+                method.returnType == Void.TYPE &&
+                method.parameterCount == 6 &&
+                method.parameterTypes[4] == Boolean::class.javaPrimitiveType &&
+                method.parameterTypes[5] == Int::class.javaPrimitiveType
+        } ?: return null
+        XposedBridge.hookMethod(scopeMethod, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val scope = param.args.getOrNull(0) ?: return
+                val fields = resolveModernDetailFields(
+                    b = scope.fieldOrNull("b"),
+                    c = scope.fieldOrNull("c"),
+                    d = scope.fieldOrNull("d"),
+                    e = scope.fieldOrNull("e"),
+                )
+                if (fields.cid != null && fields.cid <= 0L) return
+                readModernDetailIdentity(fields.bvid, fields.aid, fields.cid)
+            }
+        })
+        return "modern-detail-scope(${scopeClass.name}.${scopeMethod.name}:white=c/d/e,pink=b/c/d)"
     }
 
     private fun installPlayerUniteHooks(): String? {
@@ -237,23 +301,16 @@ internal class VideoIdentityHook(
             !Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE &&
                 method.parameterCount == 1 && isStoryControllerType(method.parameterTypes.single())
         }
-        val startMethods = widgetClass.declaredMethods.filter { method ->
-            method.name == LEGACY_STORY_START_METHOD &&
-                method.returnType == Void.TYPE &&
-                !Modifier.isStatic(method.modifiers) &&
-                method.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
-        }
-        val stopMethods = widgetClass.declaredMethods.filter { method ->
-            method.name == "onStop" && method.returnType == Void.TYPE &&
-                !Modifier.isStatic(method.modifiers) &&
-                method.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
-        }
-        if (bindMethods.size != 1 || startMethods.size != 1 || stopMethods.size != 1) {
-            Log.d("story identity unsupported or ambiguous: bind=${bindMethods.size}; start=${startMethods.size}; stop=${stopMethods.size}")
+        val bindMethod = bindMethods.singleOrNull()
+        val lifecycle = bindMethod?.let { StoryLifecycleSelector.select(widgetClass, it.name) }
+        if (bindMethod == null || lifecycle == null) {
+            Log.d(
+                "story identity unsupported or ambiguous: bind=${bindMethods.size}; " +
+                    "lifecycle=${lifecycle?.patchId ?: "none"}",
+            )
             return null
         }
-        bindMethods.forEach { method ->
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+        XposedBridge.hookMethod(bindMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val widget = param.thisObject ?: return
                     val storyController = param.args.firstOrNull() ?: return
@@ -263,21 +320,20 @@ internal class VideoIdentityHook(
                     }
                 }
             })
-        }
-        startMethods.forEach { method ->
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+        XposedBridge.hookMethod(lifecycle.startMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val widget = param.thisObject ?: return
                     val storyController = synchronized(storyControllers) { storyControllers[widget] } ?: return
                     activateStory(widget, storyController)
                 }
             })
-        }
-        stopMethods.forEach { method ->
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+        XposedBridge.hookMethod(lifecycle.stopMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (activeStoryWidget?.get() !== param.thisObject) return
-                    activeStoryWidget = null
+                    val isActive = activeStoryWidget?.get() === param.thisObject
+                    val isPaused = pausedStoryWidget?.get() === param.thisObject
+                    if (!storyStopOwnsIdentity(isActive, isPaused)) return
+                    if (isActive) activeStoryWidget = null
+                    if (isPaused) pausedStoryWidget = null
                     requestGeneration.incrementAndGet()
                     controller.clearVideo("story stopped")
                     // Some hosts resume the underlying Activity before stopping its Story
@@ -285,8 +341,7 @@ internal class VideoIdentityHook(
                     resumedDetailActivity?.get()?.let(::onActivityResumed)
                 }
             })
-        }
-        return "story-lifecycle(${widgetClass.name}.${bindMethods.single().name}/onStart/onStop)"
+        return "story-lifecycle(${widgetClass.name}.${bindMethod.name}/${lifecycle.startMethod.name}/${lifecycle.stopMethod.name};${lifecycle.patchId})"
     }
 
     private fun activateStory(widget: Any, storyController: Any) {
@@ -324,6 +379,11 @@ internal class VideoIdentityHook(
             aid = detail.numberFieldOrNull(LEGACY_AID_FIELD),
             cid = detail.numberFieldOrNull(LEGACY_CID_FIELD),
         )
+    }
+
+    private fun readModernDetailIdentity(bvid: String?, aid: Long?, cid: Long?) {
+        Log.d("modern detail identity: aid=${aid ?: 0}; bvid=${bvid.orEmpty()}; cid=${cid ?: 0}")
+        updateVideo(bvid, aid, cid)
     }
 
     private fun readLegacyVideoPage(page: Any) {
@@ -407,7 +467,6 @@ internal class VideoIdentityHook(
         const val LEGACY_SOURCE_CID_METHOD = "W"
         const val LEGACY_STORY_TITLE_WIDGET_CLASS =
             "com.bilibili.video.story.action.widget.StoryTitleWidget"
-        const val LEGACY_STORY_START_METHOD = "onStart"
         const val LEGACY_STORY_ACTIVE_METHOD = "isActive"
         const val LEGACY_STORY_DATA_METHOD = "getData"
     }
@@ -418,3 +477,25 @@ private fun Any.fieldOrNull(name: String): Any? =
 
 private fun Any.numberFieldOrNull(name: String): Long? =
     runCatching { XposedHelpers.getLongField(this, name) }.getOrNull()
+
+internal data class ModernDetailFields(val bvid: String?, val aid: Long?, val cid: Long?)
+
+/**
+ * Reads the two observed BusinessScopeDriver scope layouts. White 6.11 stores aid/bvid/cid in
+ * c/d/e; Pink 9.25 shifted them to b/c/d after an extra leading synthetic field. The runtime type
+ * of c is a stable discriminator (Number in white, String in pink).
+ */
+internal fun resolveModernDetailFields(b: Any?, c: Any?, d: Any?, e: Any?): ModernDetailFields =
+    if (c is Number) {
+        ModernDetailFields(
+            bvid = d as? String,
+            aid = c.toLong(),
+            cid = (e as? Number)?.toLong(),
+        )
+    } else {
+        ModernDetailFields(
+            bvid = c as? String,
+            aid = (b as? Number)?.toLong(),
+            cid = (d as? Number)?.toLong(),
+        )
+    }

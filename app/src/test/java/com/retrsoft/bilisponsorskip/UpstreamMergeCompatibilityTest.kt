@@ -37,6 +37,19 @@ class UpstreamMergeCompatibilityTest {
     }
 
     @Test
+    fun allUpstreamAndCustomSwitchesRoundTripTogether() {
+        val defaults = SettingsSnapshot().booleanSettings()
+        assertEquals(SettingsContract.BOOLEAN_SETTING_KEYS.toSet(), defaults.keys)
+        val inverted = SettingsContract.readBooleanSettingsForSync { _, default -> !default }
+        assertEquals(defaults.mapValues { !it.value }, inverted)
+        assertEquals(false, inverted[SettingsContract.KEY_MUTE_SEGMENTS])
+        assertEquals(false, inverted[SettingsContract.KEY_THUMBNAIL_LABELS])
+        assertEquals(false, inverted[SettingsContract.KEY_CACHE_ENABLED])
+        assertEquals(true, inverted[SettingsContract.KEY_HIDE_LAUNCHER_ICON])
+        assertEquals(true, inverted[SettingsContract.KEY_DISABLE_ANALYTICS_REPORTING])
+    }
+
+    @Test
     fun settingsTransportKeepsNewColorKeysAndEveryCustomBooleanValue() {
         val stored = SettingsSnapshot(
             hideBottomMallTab = false,
