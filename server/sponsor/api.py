@@ -101,7 +101,9 @@ def tick(state):
         # 异常对象可能含带签名的音轨 URL 或模型返回内容，日志只记类型和状态码。
         status = getattr(getattr(exc, "response", None), "status_code", None)
         log.error("任务失败 job=%s stage=%s type=%s http=%s", jid, stage, type(exc).__name__, status)
-        q.fail(jid, str(exc) if isinstance(exc, SourceError) else stage + "_failed")
+        # 只保留异常类型和 HTTP 状态，原始异常可能包含带签名 URL。
+        detail = type(exc).__name__ + (f" · HTTP {status}" if status else "")
+        q.fail(jid, str(exc) if isinstance(exc, SourceError) else stage + "_failed", detail=detail)
 
 
 def create_app(*, schedule=True):
@@ -206,6 +208,22 @@ def create_app(*, schedule=True):
 
     @app.post("/v1/jobs", dependencies=auth(app_key))
     def submit(req: RequestVideo):
+        if asr_only:
+            return resolve_job(req)
+        # 一次播放请求可能按 cid、解析分 P 后、并发入队时多次查库，只在入口计一次。
+        at = int(time.time())
+        hit = False
+        try:
+            result = resolve_job(req)
+            hit = result["status"] == "ready" and result.get("source") != "community"
+            return result
+        finally:
+            try:
+                state.queue.record_playback(at, hit)
+            except sqlite3.Error:
+                log.exception("记录实时请求统计失败")
+
+    def resolve_job(req: RequestVideo):
         if req.cid and req.page is None:
             cached = state.queue.cached(req.videoId, req.cid, playback=not asr_only)
             if cached:

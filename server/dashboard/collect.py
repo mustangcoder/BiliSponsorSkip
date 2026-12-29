@@ -1,6 +1,5 @@
 """从协调器单向导出看板快照。网页进程没有业务库、日志或凭证的读取权限。"""
 
-import ast
 import hashlib
 import json
 import os
@@ -21,67 +20,26 @@ def command(*args, timeout=12):
 
 
 def read_logs(lines):
-    scans, errors, claims = [], [], []
-    cpu, done = set(), set()
+    errors, claims = [], []
     for line in lines:
         try:
             at = int(float(line.split()[0]))
         except (ValueError, IndexError):
             continue
-        job = re.search(r"job=([a-f0-9]{32})\b", line)
-        if "关注扫描 {" in line:
-            match = re.search(r"关注扫描 (\{[^{}]{1,360}\})", line)
-            if not match:
-                continue
-            try:
-                values = ast.literal_eval(match[1])
-                scans.append(
-                    dict(
-                        at=at,
-                        **{
-                            k: int(values[k])
-                            for k in (
-                                "following",
-                                "videos",
-                                "queued",
-                                "community",
-                                "cached",
-                                "deferred",
-                                "unsupported",
-                            )
-                        },
-                    )
-                )
-            except (TypeError, KeyError, ValueError, SyntaxError):
-                continue
-        elif "claim job=" in line:
+        if "claim job=" in line:
             item = re.search(r"worker=(colo|rack|alt) start=\d+ ms=(\d+)", line)
             if item:
                 claims.append([at, item[1], int(item[2])])
-            if job:
-                cpu.add(job[1])
-        elif "分片准备完成" in line and job:
-            cpu.add(job[1])
-        elif "分析结果" in line and "done=True" in line and job:
-            done.add(job[1])
         elif any(
             t in line
             for t in (
-                "任务失败",
-                "关注扫描失败",
                 "GPU 批次暂未完成",
                 "批量音频下载失败",
                 "超过五分钟未收到转录",
             )
         ):
             stage = (
-                "媒体获取"
-                if "stage=media" in line
-                else "广告分析"
-                if "stage=analysis" in line
-                else "关注扫描"
-                if "关注扫描失败" in line
-                else "节点超时"
+                "节点超时"
                 if "超过五分钟" in line
                 else "批量音频下载"
                 if "批量音频" in line
@@ -97,7 +55,7 @@ def read_logs(lines):
                     + (" · HTTP " + status[1] if status else ""),
                 }
             )
-    return scans, errors, claims, cpu, done
+    return errors, claims
 
 
 def gpu_status(batch):
@@ -143,38 +101,110 @@ def gpu_status(batch):
     return "状态未知"
 
 
-def snapshot():
-    now = int(time.time())
-    logs = command(
-        "journalctl",
-        "-u",
-        "bss-api",
-        "--since",
-        "@" + str(now - 8 * 86400),
-        "--no-pager",
-        "-o",
-        "short-unix",
-        "-g",
-        "关注扫描 |任务失败|分析结果|分片准备完成|claim job=|关注扫描失败|GPU 批次暂未完成|批量音频下载失败|超过五分钟未收到转录",
+def scan_history(db, start, end):
+    runs = {}
+    for row in db.execute(
+        """
+        SELECT id,started AS at,since,finished,kind,status,error,stats
+        FROM watch_runs WHERE started>=? AND started<? ORDER BY started,id
+    """,
+        (start, end),
+    ):
+        run = dict(row)
+        run.update(json.loads(run.pop("stats")))
+        run["items"] = []
+        runs[run["id"]] = run
+    for row in db.execute(
+        """
+        SELECT i.run,i.video,i.cid,i.decision,i.reason,i.retry,
+               v.title,v.author,v.mid,v.published,v.unavailable
+        FROM watch_runs r JOIN watch_items i ON i.run=r.id
+        LEFT JOIN video_info v ON v.video=i.video
+        WHERE r.started>=? AND r.started<? ORDER BY i.run,v.published DESC,i.video,i.cid
+    """,
+        (start, end),
+    ):
+        item = dict(row)
+        runs[item.pop("run")]["items"].append(item)
+    return list(runs.values())
+
+
+def archive_scans(db, cutoff, directory):
+    # 把已离开近期窗口的完整北京时间自然日单独导出。网页只读导出文件。
+    days = db.execute(
+        """
+        SELECT DISTINCT (started+28800)/86400*86400-28800 FROM watch_runs WHERE started<?
+    """,
+        (cutoff,),
     )
-    scans, errors, claims, cpu, done = read_logs(logs.splitlines())
+    for (day,) in days:
+        name = time.strftime("%Y-%m-%d", time.gmtime(day + 28800))
+        target = directory / ("scans-" + name + ".json")
+        if target.exists():
+            continue
+        rows = scan_history(db, day, day + 86400)
+        if any(row["status"] == "running" for row in rows):
+            continue
+        temp = target.with_suffix(".tmp")
+        temp.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+        temp.chmod(0o640)
+        temp.replace(target)
+
+
+def snapshot(archive=None):
+    now = int(time.time())
+    try:
+        logs = command(
+            "journalctl",
+            "-u",
+            "bss-api",
+            "--since",
+            "@" + str(now - 8 * 86400),
+            "--no-pager",
+            "-o",
+            "short-unix",
+            "-g",
+            "claim job=|GPU 批次暂未完成|批量音频下载失败|超过五分钟未收到转录",
+        )
+    except (OSError, subprocess.SubprocessError):
+        # 日志只补充运行异常与节点领取量，不能阻止任务和请求计数刷新。
+        logs = None
+    errors, claims = read_logs((logs or "").splitlines())
     db = sqlite3.connect(DB, uri=True, timeout=5)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
+    # 统计与任务读取同一快照，滚动区间由浏览器按请求秒数截取。
+    tracking_since = db.execute("SELECT MIN(at) FROM playback_counts").fetchone()[0]
+    playback = [
+        list(row)
+        for row in db.execute(
+            "SELECT at,requests,hits FROM playback_counts WHERE at>=? AND requests>0 ORDER BY at",
+            (now - 8 * 86400,),
+        )
+    ]
+    cutoff = (now + 28800) // 86400 * 86400 - 28800 - 8 * 86400
+    scans = scan_history(db, cutoff, now + 1)
+    if archive is not None:
+        archive_scans(db, cutoff, archive)
+    failures = [
+        dict(row)
+        for row in db.execute("""
+        SELECT f.video,f.cid,f.failed AS at,f.error,f.origin,f.engine,f.retried,f.detail,
+               CASE WHEN later.job IS NOT NULL THEN 'failed' ELSE j.status END AS retryStatus,
+               v.title,v.author,v.mid,v.published,v.unavailable
+        FROM job_failures f LEFT JOIN jobs j ON j.id=f.retry_job
+        LEFT JOIN job_failures later ON later.job=f.retry_job
+        LEFT JOIN video_info v ON v.video=f.video ORDER BY f.failed DESC
+    """)
+    ]
     jobs = []
-    for row in db.execute("""SELECT id,video,cid,duration,status,created,updated,processed,segments,error
-             FROM jobs ORDER BY updated DESC"""):
+    for row in db.execute("""SELECT j.id,j.video,j.cid,j.duration,j.status,j.created,j.updated,j.processed,j.segments,j.error,
+                    j.origin,j.engine AS source,v.title,v.author,v.mid,v.published,v.unavailable
+             FROM jobs j LEFT JOIN video_info v ON v.video=j.video ORDER BY j.updated DESC"""):
         j = dict(row)
         jid = j.pop("id")
         j["ref"] = hashlib.sha256(jid.encode()).hexdigest()[:12]
-        j["source"] = (
-            "CPU"
-            if jid in cpu or j["status"] in ("queued", "transcribing")
-            else "GPU"
-            if jid in done or j["status"].startswith("gpu_")
-            else "—"
-        )
         j["ads"] = [
             [s["startMs"], s["endMs"]] for s in json.loads(j.pop("segments")) if s["category"] == "sponsor"
         ]
@@ -207,7 +237,12 @@ def snapshot():
     return {
         "at": now,
         "jobs": jobs,
+        "trackingSince": tracking_since,
+        "playback": playback,
+        "logsAvailable": logs is not None,
         "scans": scans,
+        "scanFrom": cutoff,
+        "failures": failures,
         "events": errors,
         "claims": [[*k, n, lengths[k]] for k, n in counts.items()],
         "services": services,
@@ -219,7 +254,7 @@ def snapshot():
 
 
 if __name__ == "__main__":
-    snap = snapshot()
+    snap = snapshot(archive=TARGET)
     temp = TARGET / "snapshot.tmp"
     temp.write_text(json.dumps(snap, ensure_ascii=False, separators=(",", ":")))
     temp.chmod(0o640)

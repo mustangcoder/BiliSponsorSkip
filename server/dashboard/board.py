@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from collections import deque
@@ -96,9 +97,26 @@ async def snapshot(request):
     except (ValueError, OSError):
         titles = {}
     for job in snap["jobs"]:
-        job["title"], job["author"] = titles.get(job["video"], ["", ""])
+        cached = titles.get(job["video"]) or []
+        for index, field in enumerate(("title", "author", "mid", "published")):
+            if not job.get(field) and len(cached) > index:
+                job[field] = cached[index]
+        job["title"] = job.get("title") or ""
+        job["author"] = job.get("author") or ""
     snap["now"] = int(time.time())
     return JSONResponse(snap)
+
+
+async def archived_scans(request):
+    if not signed_in(request):
+        return Response(status_code=401)
+    day = request.path_params["day"]
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        return Response(status_code=400)
+    archive = DATA.with_name("scans-" + day + ".json")
+    if not archive.is_file():
+        return JSONResponse([])
+    return FileResponse(archive, media_type="application/json")
 
 
 app = Starlette(
@@ -106,6 +124,7 @@ app = Starlette(
         Route("/", home),
         Route("/assets/{name}", asset),
         Route("/api/overview", snapshot),
+        Route("/api/scans/{day}", archived_scans),
         Route("/login", login, methods=["POST"]),
         Route("/logout", logout, methods=["POST"]),
     ]

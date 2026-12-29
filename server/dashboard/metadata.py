@@ -20,7 +20,10 @@ def update():
         dict.fromkeys(
             j["video"]
             for j in jobs
-            if re.fullmatch(r"BV[0-9a-zA-Z]{10}", j["video"]) and j["video"] not in titles
+            if re.fullmatch(r"BV[0-9a-zA-Z]{10}", j["video"])
+            and j["video"] not in titles
+            and not j.get("title")
+            and not j.get("unavailable")
         )
     )
     with httpx.Client(
@@ -47,7 +50,12 @@ def update():
                     break
                 item = value.get("data") or {}
                 if item.get("bvid") == video:
-                    titles[video] = [str(item["title"])[:150], str(item["owner"]["name"])[:60]]
+                    titles[video] = [
+                        str(item["title"])[:150],
+                        str(item["owner"]["name"])[:60],
+                        str(item["owner"]["mid"]),
+                        int(item["pubdate"]),
+                    ]
                     tmp = cache.with_suffix(".tmp")
                     tmp.write_text(json.dumps(titles, ensure_ascii=False))
                     tmp.replace(cache)

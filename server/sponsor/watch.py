@@ -1,6 +1,7 @@
 """按已登录账号的关注关系和视频动态，筛选待分析的分 P。"""
 
 import hashlib
+import json
 import logging
 import re
 import sqlite3
@@ -94,10 +95,16 @@ def discover(client, uid, session, since, until):
             times.append(published)
             if str(author["mid"]) not in following or not since <= published <= until:
                 continue
-            video = modules["module_dynamic"]["major"]["archive"]["bvid"]
+            archive = modules["module_dynamic"]["major"]["archive"]
+            video = archive["bvid"]
             if not VIDEO.fullmatch(video):
                 raise ScanError("视频编号异常")
-            found[video] = published
+            found[video] = (
+                str(archive.get("title") or "").strip()[:150] or None,
+                str(author.get("name") or "").strip()[:60] or None,
+                str(author["mid"]),
+                published,
+            )
         if not feed["has_more"] or (times and max(times) < since):
             break
         if not feed.get("offset") or feed["offset"] == offset:
@@ -156,62 +163,146 @@ def community(client, video):
     raise ScanError("社区状态未知")
 
 
-def scan(client, q, uid, session, now):
-    with q.db() as db:
-        last = db.execute("SELECT scanned FROM watch_state WHERE uid=?", (uid,)).fetchone()
-    since = last[0] - 300 if last else now - 86400
-    count, found = discover(client, uid, session, since, now)
-    # 游标和重试清单一起提交。部分视频查询失败也不会因跨过时间窗口而丢失。
-    with q.db(True) as db:
-        db.executemany(
-            "INSERT OR IGNORE INTO watch_pending VALUES(?,?,?)", [(uid, v, t) for v, t in found.items()]
-        )
-        db.execute("INSERT OR REPLACE INTO watch_state VALUES(?,?)", (uid, now))
-        pending = db.execute(
-            "SELECT video FROM watch_pending WHERE uid=? ORDER BY published DESC", (uid,)
-        ).fetchall()
-    stats = {
-        "following": count,
-        "videos": len(found),
-        "community": 0,
-        "cached": 0,
-        "queued": 0,
-        "deferred": 0,
-        "unsupported": 0,
-    }
-    for (video,) in pending:
-        try:
-            marked = None
-            for part in pages(client, video):
-                cid = str(part["cid"])
-                seconds = int(part["duration"])
-                if q.cached(video, cid):
-                    stats["cached"] += 1
-                    continue
+def save_info(db, records):
+    """仅保存视频公开信息，缺失的字段不能覆盖已有值。"""
+    db.executemany(
+        """
+        INSERT INTO video_info(video,title,author,mid,published) VALUES(?,?,?,?,?)
+        ON CONFLICT(video) DO UPDATE SET
+            title=coalesce(excluded.title,title), author=coalesce(excluded.author,author),
+            mid=coalesce(excluded.mid,mid), published=coalesce(excluded.published,published),
+            unavailable=CASE WHEN excluded.title IS NULL THEN unavailable ELSE 0 END
+    """,
+        records,
+    )
+
+
+def _process(client, q, run, uid, video, retry):
+    cid = ""
+    try:
+        marked = None
+        parts = pages(client, video)
+        for part in parts:
+            cid = str(part["cid"])
+            seconds = int(part["duration"])
+            if not cid.isdecimal() or int(cid) <= 0:
+                raise ValueError("分 P 无效")
+            if q.cached(video, cid):
+                decision = "cached"
+            elif not 0 < seconds <= MAX_SECONDS:
+                decision = "unsupported"
+            else:
                 if marked is None:
                     marked = community(client, video)
-                if cid in marked:
-                    stats["community"] += 1
-                elif not 0 < seconds <= MAX_SECONDS:
-                    stats["unsupported"] += 1
-                else:
-                    job = q.submit(video, cid, seconds, gpu=True)
-                    if job["status"] == "failed":
-                        raise ScanError("等待重试")
-                    stats["queued"] += 1
-        except (ScanError, SourceError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            log.warning("分 P 待重试 type=%s", type(exc).__name__)
-            stats["deferred"] += 1
-            continue
+                decision = "community" if cid in marked else "queued"
+            with q.db(True) as db:
+                if decision == "queued":
+                    job, created = q.enqueue(db, video, cid, seconds, gpu=True)
+                    if not created:
+                        if db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()[0] == "failed":
+                            raise ScanError("等待重试")
+                        decision = "cached"
+                db.execute(
+                    "INSERT OR REPLACE INTO watch_items VALUES(?,?,?,?,?,?)",
+                    (run, video, cid, decision, None, retry),
+                )
+            cid = ""
+    except (ScanError, SourceError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        reason = type(exc).__name__
+        log.warning("分 P 待重试 type=%s", reason)
         with q.db(True) as db:
-            db.execute("DELETE FROM watch_pending WHERE uid=? AND video=?", (uid, video))
-    return stats
+            db.execute("DELETE FROM watch_items WHERE run=? AND video=? AND decision='pending'", (run, video))
+            db.execute(
+                "INSERT OR REPLACE INTO watch_items VALUES(?,?,?,'deferred',?,?)",
+                (run, video, cid, reason, retry),
+            )
+        return
+    with q.db(True) as db:
+        db.execute("DELETE FROM watch_items WHERE run=? AND video=? AND decision='pending'", (run, video))
+        db.execute("DELETE FROM watch_pending WHERE uid=? AND video=?", (uid, video))
+
+
+def _finish(q, run, error=None):
+    with q.db(True) as db:
+        stats = json.loads(db.execute("SELECT stats FROM watch_runs WHERE id=?", (run,)).fetchone()[0])
+        for key in ("queued", "community", "cached", "deferred", "unsupported"):
+            stats[key] = 0
+        stats.update(
+            dict(
+                db.execute("SELECT decision,count(*) FROM watch_items WHERE run=? GROUP BY decision", (run,))
+            )
+        )
+        db.execute(
+            "UPDATE watch_runs SET finished=?,status=?,stats=?,error=? WHERE id=?",
+            (int(time.time()), "failed" if error else "done", json.dumps(stats), error, run),
+        )
+        return stats
+
+
+def scan(client, q, uid, session, now):
+    midnight = (now + 28800) // 86400 * 86400 - 28800
+    with q.db(True) as db:
+        last = db.execute("SELECT scanned FROM watch_state WHERE uid=?", (uid,)).fetchone()
+        daily = not db.execute(
+            "SELECT 1 FROM watch_runs WHERE uid=? AND kind='daily' AND status='done' AND started>=? LIMIT 1",
+            (uid, midnight),
+        ).fetchone()
+        since = last[0] - 300 if last else now - 86400
+        if daily:
+            since = min(since, now - 86400)
+        run = db.execute(
+            "INSERT INTO watch_runs(uid,started,since,kind,status) VALUES(?,?,?,?,'running')",
+            (uid, now, since, "daily" if daily else "regular"),
+        ).lastrowid
+    try:
+        if isinstance(session, Path):
+            if session.stat().st_mode & 0o077:
+                raise PermissionError("登录文件权限应为 600")
+            session = session.read_text().strip()
+            if not session or any(char in session for char in ";\r\n"):
+                raise ValueError("登录文件无效")
+        count, found = discover(client, uid, session, since, now)
+        # 先将元数据、重试清单和游标一并落库，中途重启可接续。
+        with q.db(True) as db:
+            save_info(db, ((v, *fields) for v, fields in found.items()))
+            retries = {r[0] for r in db.execute("SELECT video FROM watch_pending WHERE uid=?", (uid,))}
+            db.executemany(
+                "INSERT OR IGNORE INTO watch_pending VALUES(?,?,?)",
+                [(uid, v, fields[3]) for v, fields in found.items()],
+            )
+            db.execute("INSERT OR REPLACE INTO watch_state VALUES(?,?)", (uid, now))
+            pending = db.execute(
+                "SELECT video FROM watch_pending WHERE uid=? ORDER BY published DESC", (uid,)
+            ).fetchall()
+            db.execute(
+                "UPDATE watch_runs SET stats=? WHERE id=?",
+                (json.dumps({"following": count, "videos": len(found), "retries": len(retries)}), run),
+            )
+            db.executemany(
+                "INSERT INTO watch_items VALUES(?,?,'','pending',NULL,?)",
+                [(run, video, video in retries) for (video,) in pending],
+            )
+        for (video,) in pending:
+            _process(client, q, run, uid, video, video in retries)
+        return _finish(q, run)
+    except Exception as exc:
+        _finish(q, run, type(exc).__name__)
+        raise
 
 
 def run_watcher(q, stop, uid, session_file, scanning):
     with q.db() as db:
+        stale = db.execute("SELECT id FROM watch_runs WHERE uid=? AND status='running'", (uid,)).fetchall()
+    for (run,) in stale:
+        _finish(q, run, "InterruptedError")
+    with q.db() as db:
         last = db.execute("SELECT scanned FROM watch_state WHERE uid=?", (uid,)).fetchone()
-    due = last[0] + 1800 if last else 0
+        reconciled = db.execute(
+            "SELECT 1 FROM watch_runs WHERE uid=? AND kind='daily' AND status='done' LIMIT 1",
+            (uid,),
+        ).fetchone()
+    # 首次升级立即补扫，后续重启保留原来的半小时间隔。
+    due = last[0] + 1800 if last and reconciled and not stale else 0
 
     def throttle(request):
         if stop.wait(0.55):
@@ -229,13 +320,7 @@ def run_watcher(q, stop, uid, session_file, scanning):
             if now >= due:
                 scanning.set()
                 try:
-                    path = Path(session_file)
-                    if path.stat().st_mode & 0o077:
-                        raise PermissionError("登录文件权限应为 600")
-                    session = path.read_text().strip()
-                    if not session or any(char in session for char in ";\r\n"):
-                        raise ValueError("登录文件无效")
-                    stats = scan(client, q, uid, session, now)
+                    stats = scan(client, q, uid, Path(session_file), now)
                     log.info("关注扫描 %s", stats)
                     due = now + 1800
                 except (

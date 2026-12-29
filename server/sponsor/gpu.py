@@ -143,7 +143,7 @@ def ingest(q, batch, jobs, output):
                 (jid, duration, json.dumps(result["lines"], ensure_ascii=False)),
             )
             db.execute(
-                "UPDATE jobs SET status='gpu_analyze',duration=?,updated=? WHERE id=?",
+                "UPDATE jobs SET status='gpu_analyze',engine='GPU',duration=?,updated=? WHERE id=?",
                 (duration, time.time(), jid),
             )
         db.execute("DELETE FROM gpu_batch WHERE id=?", (batch,))

@@ -6,6 +6,25 @@
 <div class="heading"><div><h1>广告识别看板</h1><p id="range">正在读取协调器快照…</p></div>
 <nav id="period" aria-label="统计范围"><button data-span="last" class="on">昨晚</button><button data-span="today">今天</button><button data-span="day">近 24 小时</button><button data-span="week">近 7 天</button></nav></div>
 <div id="kpi" class="metrics"></div>
+<div class="grid summary">
+<section>
+<div class="line"><h2>任务来源</h2><small>按首次创建入口归类</small></div>
+<table class="origins">
+<thead><tr><th>来源</th><th>完成</th><th>有广告</th><th>广告段</th><th>检出率</th></tr></thead>
+<tbody id="sources"></tbody>
+</table>
+<div id="takeover" class="hint"></div>
+</section>
+<section>
+<div class="line"><h2>实时播放请求</h2><small>按请求时间</small></div>
+<div class="traffic">
+<div>请求次数<strong id="requests">—</strong></div>
+<div>缓存命中次数<strong id="hits">—</strong></div>
+<div>命中率<strong id="rate">—</strong></div>
+</div>
+<div id="tracking" class="hint"></div>
+</section>
+</div>
 <div class="grid">
 <section><div class="line"><h2>每小时完成量</h2><div class="legend"><i></i>已完成<i></i>有广告</div></div>
 <div id="chart"></div>
@@ -14,11 +33,16 @@
 </div>
 <div class="nodes" id="nodes"></div>
 <section class="records">
-<div class="line filters"><nav id="tabs" aria-label="记录"><button class="on" data-tab="jobs">识别结果</button><button data-tab="doing">当前任务</button><button data-tab="scan">扫描记录</button><button data-tab="error">异常事件</button></nav><div id="tools"><input id="filter" placeholder="搜索标题、UP 主或 BV 号" aria-label="搜索视频"><label><input type="checkbox" id="ads" checked>仅有广告</label><label><input type="checkbox" id="long">标记过半</label></div></div>
+<div class="line filters"><nav id="tabs" aria-label="记录"><button class="on" data-tab="jobs">识别结果</button><button data-tab="doing">当前任务</button><button data-tab="scan">扫描记录</button><button data-tab="error">异常事件</button></nav><div id="tools"><select id="origin" aria-label="按任务来源筛选">
+<option value="all">全部来源</option><option value="realtime">实时播放</option><option value="batch">批量扫描</option><option value="taken">批量转 CPU</option><option value="unknown">来源未知</option>
+</select><input id="filter" placeholder="搜索标题、UP 主或 BV 号" aria-label="搜索视频"><label><input type="checkbox" id="ads" checked>仅有广告</label><label><input type="checkbox" id="long">标记过半</label></div></div>
+<div id="historyTools" hidden><label>历史日期 <input type="date" id="scanDay"></label><button id="resetDay">清除日期</button><small id="dateLabel"></small></div>
 <div id="table"></div><div class="line" id="pages"></div>
 </section>
 <details class="help"><summary>数据口径与更新频率</summary>
 <p>以北京时间计算，昨晚为前一日 18:00 至当日 06:00。统计已完整分析并保存的分 P，按完成时间归属。社区已有标记、仅转录、失败或尚未完成的任务不计入。AI 判断可能有误，区间按分 P 起点计时。「标记过半」表示标记时长超过片长 50%，仅用于筛选复核，不影响跳过逻辑。</p>
-<p>转录来源按协调器日志归类。有分片准备或领取记录的为 CPU，只有完整分析记录的归入 GPU。节点连接按协调器观察到的 TCP 来源地址判断，地址变化时可能显示未观测到。领取量包含重试和纯转录任务。异常事件与最终失败任务数可能不同。</p>
-<p>每 45 秒采集一次，页面每分钟自动更新。任务结果来自持久库，扫描和异常来自近 8 天内保留的系统日志。部分已清理的失败任务无法再关联视频。当前队列不受所选统计时间影响。</p></details>
+<p>来源按分 P 首次建任务的入口统计。批量任务转 CPU 后仍计入批量。来源和转录方式来自任务库，未记录的历史任务归入未知。筛选来源只影响下方列表。</p>
+<p>实时请求按协调器收到并通过鉴权和参数校验的任务提交计数，含重试和处理失败，不含状态轮询、定时扫描与纯转录。直接返回已完成的 AI 结果才计为命中，包含无广告结论。复用进行中的任务和社区标记不计入命中。命中率为缓存命中次数除以实时请求次数，没有请求时显示「—」。</p>
+<p>节点连接按协调器观察到的 TCP 来源地址判断，地址变化时可能显示未观测到。领取量包含重试和纯转录任务。异常事件与最终失败任务数可能不同。</p>
+<p>每 45 秒采集一次，页面每分钟自动更新。扫描、逐条明细与任务失败记录持久保存。展开扫描记录可查看每个分 P 的处理结果，升级前只有摘要。动态按视频去重，入队和复用按分 P 统计，含前次重试。每天首轮回看最近 24 小时，可能和定时扫描重复发现同一视频。历史日期只筛选下方列表，运行日志事件限近 8 天。当前队列不受所选统计时间影响。</p></details>
 <footer>只读访问 · 北京时间 UTC+8 · 不含转录原文</footer></main></body></html>
