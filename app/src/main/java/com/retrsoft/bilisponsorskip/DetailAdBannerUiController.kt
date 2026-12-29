@@ -34,6 +34,11 @@ internal class DetailAdBannerUiController(
     }
 
     fun onActivityResumed(activity: Activity) {
+        if (activity.javaClass.name !in TARGET_ACTIVITY_CLASSES) {
+            resumedActivity = null
+            stopObservingLayout()
+            return
+        }
         resumedActivity = WeakReference(activity)
         observeLayout(activity)
         requestRender()
@@ -53,7 +58,7 @@ internal class DetailAdBannerUiController(
     }
 
     private fun requestRender() {
-        if (renderScheduled) return
+        if (renderScheduled || resumedActivity?.get() == null) return
         renderScheduled = true
         mainHandler.postDelayed({
             renderScheduled = false

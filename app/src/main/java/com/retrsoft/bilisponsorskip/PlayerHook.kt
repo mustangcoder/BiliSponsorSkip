@@ -51,7 +51,7 @@ internal class PlayerHook(
             installResolution(cached)
             return
         }
-        val resolution = resolveKnown940PlayerMethods() ?: scanner.query { bridge ->
+        val resolution = resolveKnownPlayerMethods() ?: scanner.query { bridge ->
             resolvePlayerMethods(bridge)
         }.also {
             Log.d("player methods resolved by dex scan in ${SystemClock.elapsedRealtime() - startedAt} ms")
@@ -170,9 +170,11 @@ internal class PlayerHook(
         )
     }
 
-    private fun resolveKnown940PlayerMethods(): Resolution? {
+    private fun resolveKnownPlayerMethods(): Resolution? {
+        val playerName = if (cache.pink925) "iw32" else KNOWN_940_PLAYER_CLASS
+        val stateName = if (cache.pink925) "t" else KNOWN_940_STATE_METHOD
         val playerClass = runCatching {
-            Class.forName(KNOWN_940_PLAYER_CLASS, false, classLoader)
+            Class.forName(playerName, false, classLoader)
         }.getOrNull() ?: return null
         val seekMethod = declaredMethodsInHierarchy(playerClass).firstOrNull { method ->
             method.name == "seekTo" &&
@@ -185,16 +187,18 @@ internal class PlayerHook(
         val positionMethods = findPositionMethods(playerClass)
         if (positionMethods.isEmpty()) return null
         val stateMethods = declaredMethodsInHierarchy(playerClass).filter { method ->
-            method.name == KNOWN_940_STATE_METHOD &&
+            method.name == stateName &&
                 method.returnType == Void.TYPE &&
                 !Modifier.isStatic(method.modifiers) &&
                 method.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType!!))
         }
-        Log.d("using known 9.4.0 player resolution without DexKit: ${playerClass.name}")
+        val durationMethods = findDurationMethods(playerClass)
+        if (cache.pink925 && (stateMethods.size != 1 || durationMethods.isEmpty())) return null
+        Log.d("using known player resolution without DexKit: ${playerClass.name}")
         return Resolution(
             seekMethod,
             positionMethods,
-            findDurationMethods(playerClass),
+            durationMethods,
             stateMethods,
         )
     }

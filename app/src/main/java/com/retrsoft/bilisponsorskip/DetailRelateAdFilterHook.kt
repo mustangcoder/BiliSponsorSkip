@@ -80,6 +80,7 @@ internal class DetailRelateAdFilterHook(
         val DETAIL_RELATE_ITEM_CLASSES = setOf(
             "com.bilibili.ship.theseus.united.page.intro.module.relate.B0",
             "com.bilibili.ship.theseus.united.page.intro.module.relate.D0",
+            "d8b2", // 粉版 9.25.0，保留返回类型及 RelateCardType 字段校验
         )
         const val RUNNING_COMPONENT_CLASS = "com.bilibili.app.gemini.ui.RunningUIComponent"
     }

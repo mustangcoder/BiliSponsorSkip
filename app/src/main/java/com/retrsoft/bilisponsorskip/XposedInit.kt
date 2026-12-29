@@ -148,6 +148,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
             ),
         )
         val feedThumbnailUi = FeedThumbnailInjector(application, settings, videoLabelRepository)
+        controller.addUiStateListener(feedThumbnailUi::onSettingsChanged)
         installCacheManagementReceiver(application, controller, hookHealthPublisher) {
             videoLabelRepository.clearCache()
             feedThumbnailUi.clearCachedLabels()
@@ -422,6 +423,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
             submissionUi?.onActivityDestroyed(activity)
             detailAdBannerUi?.onActivityDestroyed(activity)
             mineGameCenterUi?.onActivityDestroyed(activity)
+            feedThumbnailUi?.onActivityPaused(activity)
         }
     }
 

@@ -15,6 +15,24 @@ class VideoLabelBatchTest {
     val temp = TemporaryFolder()
 
     @Test
+    fun batchUsesOneTimestampAndRejectsStaleServerResults() {
+        val file = File(temp.root, "labels.json")
+        var now = 1000L
+        val cache = VideoLabelCache(file, "https://a", "1", clock = { now++ }, ttlMs = 1000)
+        val labels = (1..100).associate { "BV$it" to if (it == 1) "sponsor" else null }
+        val start = now
+        cache.putAll(labels, "https://a", "1")
+        assertEquals(start + 1, now)
+        val reopened = VideoLabelCache(file, "https://a", "1", clock = { now })
+        assertEquals(100, reopened.entryCount())
+        assertEquals(CachedVideoLabel(null), reopened.get("BV2"))
+        assertEquals("sponsor", reopened.get("BV1")?.category)
+        cache.rebind("https://b", "2")
+        cache.putAll(labels, "https://a", "1")
+        assertEquals(0, cache.entryCount())
+    }
+
+    @Test
     fun parsesBatchAndUsesUpstreamWholeVideoCategoryPriority() {
         val labels = SponsorBlockClient().parseVideoLabelsBatch(
             """
@@ -55,8 +73,7 @@ class VideoLabelBatchTest {
         val file = File(temp.root, "video-label-cache.json")
         var now = 1000L
         val cache = VideoLabelCache(file, "https://a", "epoch", clock = { now }, ttlMs = 100)
-        cache.put("BV1aaaaaaaaa", "exclusive_access")
-        cache.put("BV1bbbbbbbbb", null)
+        cache.putAll(mapOf("BV1aaaaaaaaa" to "exclusive_access", "BV1bbbbbbbbb" to null), "https://a", "epoch")
         assertEquals(CachedVideoLabel("exclusive_access"), cache.get("BV1aaaaaaaaa"))
         assertEquals(CachedVideoLabel(null), cache.get("BV1bbbbbbbbb"))
         assertNull(cache.get("BV1ccccccccc"))
@@ -73,9 +90,8 @@ class VideoLabelBatchTest {
     fun cacheIsScopedByServerEpochAndHonorsCapacity() {
         val file = File(temp.root, "video-label-cache.json")
         val cache = VideoLabelCache(file, "https://a", "1", clock = { 1000L }, maxEntries = 2)
-        cache.put("BV1aaaaaaaaa", "sponsor")
-        cache.put("BV1bbbbbbbbb", "selfpromo")
-        cache.put("BV1ccccccccc", "exclusive_access")
+        cache.putAll(mapOf("BV1aaaaaaaaa" to "sponsor", "BV1bbbbbbbbb" to "selfpromo"), "https://a", "1")
+        cache.putAll(mapOf("BV1ccccccccc" to "exclusive_access"), "https://a", "1")
         assertEquals(2, cache.entryCount())
         assertNull(cache.get("BV1aaaaaaaaa"))
         cache.rebind("https://b", "1")

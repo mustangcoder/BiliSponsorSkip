@@ -193,7 +193,6 @@ internal class AiFeed(private val onChanged: () -> Unit) {
                         else -> Long.MAX_VALUE
                     }
                     session.job = null
-                    Log.e("AI 片段查询失败：${result.exceptionOrNull()?.javaClass?.simpleName}")
                 } else {
                     session.failures = 0
                     session.job = received
@@ -201,6 +200,7 @@ internal class AiFeed(private val onChanged: () -> Unit) {
                 }
                 session.job?.segments.orEmpty() != previous
             }
+            result.exceptionOrNull()?.let { Log.e("AI 片段查询失败：${it.javaClass.simpleName}") }
             if (changed) onChanged()
         }
     }

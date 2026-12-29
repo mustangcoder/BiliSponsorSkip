@@ -100,16 +100,6 @@ internal class SubmissionUiInjector(
     private fun render() {
         val activity = resumedActivity?.get()
         val snapshot = controller.uiSnapshot()
-        val playerPage = activity?.let(::isVideoPlayerPage) ?: false
-        val placement = activity?.let(::findButtonPlacement)
-        if (activity != null && playerPage && placement == null &&
-            activity.javaClass.name != LEGACY_VIDEO_DETAILS_ACTIVITY
-        ) {
-            logPlacementDiagnostics(activity)
-        } else if (placement != null) {
-            placementDiagnosticSamples = 0
-            lastPlacementDiagnosticAt = 0L
-        }
         if (draft.video != snapshot.video) {
             draft.video = snapshot.video
             draft.startMs = null
@@ -117,41 +107,41 @@ internal class SubmissionUiInjector(
             votedUuids.clear()
             menu?.dismiss()
         }
-        val shouldShow = activity != null &&
-            !activity.isFinishing &&
-            !activity.isDestroyed &&
-            snapshot.video != null &&
-            snapshot.showSubmissionButton &&
-            playerPage &&
-            placement != null
-
-        if (snapshot.video != null && snapshot.showSubmissionButton) {
-            val target = when {
-                placement?.regularPlayer == true -> "regular"
-                placement?.parent?.let(::resourceName) == LEGACY_FULLSCREEN_TOP_ID -> "legacy-fullscreen"
-                placement?.parent?.let(::resourceName) == PORTRAIT_ACTIONS_RIGHT_ID -> "portrait-detail"
-                placement?.anchor?.let(::resourceName) == LEGACY_PROJECTION_LAYOUT_ID -> "legacy-top-controls"
-                placement != null -> "story"
-                else -> "none"
-            }
-            val signature = "activity=${activity?.javaClass?.name}; playerPage=$playerPage; target=$target; show=$shouldShow"
-            if (lastVisibilitySignature != signature) {
-                lastVisibilitySignature = signature
-                Log.d("submission UI visibility: $signature")
-            }
-        }
-
-        if (!shouldShow) {
-            val keepOpenMenu = activity != null &&
-                !activity.isFinishing &&
-                !activity.isDestroyed &&
-                snapshot.video != null &&
-                snapshot.showSubmissionButton &&
-                playerPage
-            removeButton(dismissMenu = !keepOpenMenu)
+        if (activity == null || activity.isFinishing || activity.isDestroyed ||
+            snapshot.video == null || !snapshot.showSubmissionButton
+        ) {
+            stopObservingLayout()
+            removeButton(dismissMenu = true)
             return
         }
-        val target = requireNotNull(placement)
+        observeLayout(activity)
+        val views = activity.window?.decorView?.let(::findAllViews).orEmpty()
+        val playerPage = isVideoPlayerPage(views)
+        val placement = if (playerPage) findButtonPlacement(activity, views) else null
+        if (playerPage && placement == null && activity.javaClass.name != LEGACY_VIDEO_DETAILS_ACTIVITY) {
+            logPlacementDiagnostics(activity, views)
+        } else if (placement != null) {
+            placementDiagnosticSamples = 0
+            lastPlacementDiagnosticAt = 0L
+        }
+        val location = when {
+            placement?.regularPlayer == true -> "regular"
+            placement?.parent?.let(::resourceName) == LEGACY_FULLSCREEN_TOP_ID -> "legacy-fullscreen"
+            placement?.parent?.let(::resourceName) == PORTRAIT_ACTIONS_RIGHT_ID -> "portrait-detail"
+            placement?.anchor?.let(::resourceName) == LEGACY_PROJECTION_LAYOUT_ID -> "legacy-top-controls"
+            placement != null -> "story"
+            else -> "none"
+        }
+        val signature = "activity=${activity.javaClass.name}; playerPage=$playerPage; target=$location"
+        if (lastVisibilitySignature != signature) {
+            lastVisibilitySignature = signature
+            Log.d("submission UI visibility: $signature")
+        }
+        if (placement == null) {
+            removeButton(dismissMenu = !playerPage)
+            return
+        }
+        val target = placement
         if (buttonParent !== target.parent || button?.parent !== target.parent) {
             removeButton(dismissMenu = false)
             attachButton(activity, target)
@@ -280,9 +270,7 @@ internal class SubmissionUiInjector(
             .onFailure { Log.e("failed to set layout constraint $name", it) }
     }
 
-    private fun findButtonPlacement(activity: Activity): ButtonPlacement? {
-        val decor = activity.window?.decorView ?: return null
-        val views = findAllViews(decor)
+    private fun findButtonPlacement(activity: Activity, views: List<View>): ButtonPlacement? {
         val storyMode = views.any { resourceName(it) in STORY_SEEKBAR_IDS && it.isShown }
         if (storyMode) findStoryPlacement(activity, views)?.let { return it }
         if (activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
@@ -319,29 +307,24 @@ internal class SubmissionUiInjector(
         return ButtonPlacement(controls, likeIndex, false, likeContainer)
     }
 
-    private fun logPlacementDiagnostics(activity: Activity) {
+    private fun logPlacementDiagnostics(activity: Activity, views: List<View>) {
         val now = SystemClock.uptimeMillis()
         if (placementDiagnosticSamples >= MAX_PLACEMENT_DIAGNOSTIC_SAMPLES ||
             now - lastPlacementDiagnosticAt < PLACEMENT_DIAGNOSTIC_INTERVAL_MS
         ) return
         lastPlacementDiagnosticAt = now
         placementDiagnosticSamples++
-        val decor = activity.window?.decorView ?: return
-        val candidates = findAllViews(decor).asSequence()
+        val candidates = views.asSequence()
             .filter { it.isShown && it.width > 0 && it.height > 0 }
             .mapNotNull { view ->
                 val name = resourceName(view)
-                val description = view.contentDescription?.toString()?.trim().orEmpty()
-                val text = (view as? TextView)?.text?.toString()?.trim().orEmpty()
-                if (name.isBlank() && description.isBlank() && text.isBlank()) return@mapNotNull null
+                if (name.isBlank()) return@mapNotNull null
                 val parent = (view.parent as? View)?.let(::resourceName).orEmpty()
                 buildString {
                     append(name.ifBlank { "-" })
                     append('|').append(view.javaClass.name)
                     append('|').append(view.width).append('x').append(view.height)
                     if (parent.isNotBlank()) append("|parent=").append(parent)
-                    if (description.isNotBlank()) append("|desc=").append(description.take(DIAGNOSTIC_TEXT_LIMIT))
-                    if (text.isNotBlank()) append("|text=").append(text.take(DIAGNOSTIC_TEXT_LIMIT))
                 }
             }
             .take(MAX_PLACEMENT_DIAGNOSTIC_VIEWS)
@@ -840,9 +823,8 @@ internal class SubmissionUiInjector(
         return ScrollView(activity).apply { addView(root) }
     }
 
-    private fun isVideoPlayerPage(activity: Activity): Boolean {
-        val decor = activity.window?.decorView ?: return false
-        return findAllViews(decor).any { view ->
+    private fun isVideoPlayerPage(views: List<View>): Boolean {
+        return views.any { view ->
             val idName = if (view.id == View.NO_ID) "" else
                 runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
             val className = view.javaClass.name
@@ -1038,7 +1020,6 @@ internal class SubmissionUiInjector(
 
     fun onActivityResumed(activity: Activity) {
         resumedActivity = WeakReference(activity)
-        observeLayout(activity)
         requestImmediateRender()
     }
     fun onActivityPaused(activity: Activity) {
@@ -1224,7 +1205,6 @@ internal class SubmissionUiInjector(
         const val MAX_PLACEMENT_DIAGNOSTIC_SAMPLES = 3
         const val PLACEMENT_DIAGNOSTIC_INTERVAL_MS = 2_000L
         const val MAX_PLACEMENT_DIAGNOSTIC_VIEWS = 180
-        const val DIAGNOSTIC_TEXT_LIMIT = 40
         const val SUBMISSION_ICON_SIZE_DP = 24
         const val MIN_SUBMISSION_ICON_PADDING_DP = 8
         const val HALF_SCREEN_SEEKBAR_ID = "bbplayer_halfscreen_seekbar"

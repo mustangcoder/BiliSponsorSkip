@@ -45,21 +45,22 @@ internal class VideoLabelCache internal constructor(
         val entry = entries[bvid] ?: return null
         if (clock() >= entry.expiresAt) {
             removeEntry(bvid)
-            persist()
             return null
         }
         return CachedVideoLabel(entry.category)
     }
 
     @Synchronized
-    fun put(bvid: String, category: String?) {
-        if (bvid.isBlank()) return
+    fun putAll(labels: Map<String, String?>, expectedServer: String, expectedEpoch: String) {
+        if (labels.isEmpty() || expectedServer != serverUrl || expectedEpoch != epoch) return
         val now = clock()
         removeExpired(now)
-        removeEntry(bvid)
-        val size = (category?.length ?: 0).toLong()
-        entries[bvid] = Entry(now + ttlMs, category)
-        totalSizeBytes += size
+        for ((bvid, category) in labels) {
+            if (bvid.isBlank()) continue
+            removeEntry(bvid)
+            entries[bvid] = Entry(now + ttlMs, category)
+            totalSizeBytes += (category?.length ?: 0).toLong()
+        }
         evictOldestUntilWithinLimits()
         persist()
     }
@@ -212,7 +213,7 @@ internal class VideoLabelRepository(
         val preferences = settings.current
         synchronized(cache) {
             cache.rebind(preferences.serverUrl, preferences.cacheEpoch)
-            if (!preferences.cacheEnabled) cache.clear()
+            if (!preferences.cacheEnabled && cache.entryCount() != 0) cache.clear()
         }
         val labels = LinkedHashMap<String, String?>()
         val failed = LinkedHashSet<String>()
@@ -228,11 +229,9 @@ internal class VideoLabelRepository(
         for (chunk in toFetch.chunked(SponsorBlockClient.VIDEO_LABEL_BATCH_LIMIT)) {
             when (val result = client.fetchVideoLabelsBatch(chunk)) {
                 is SponsorBlockClient.VideoLabelsResult.Success -> {
-                    for (bvid in chunk) {
-                        val rawCategory = result.labels[bvid]
-                        if (preferences.cacheEnabled) cache.put(bvid, rawCategory)
-                        labels[bvid] = enabledLabel(rawCategory, preferences)
-                    }
+                    val batch = chunk.associateWith { result.labels[it] }
+                    if (preferences.cacheEnabled) cache.putAll(batch, preferences.serverUrl, preferences.cacheEpoch)
+                    for ((bvid, category) in batch) labels[bvid] = enabledLabel(category, preferences)
                 }
                 is SponsorBlockClient.VideoLabelsResult.Failure -> failed += chunk
             }

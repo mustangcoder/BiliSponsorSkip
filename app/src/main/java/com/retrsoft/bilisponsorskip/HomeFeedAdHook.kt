@@ -37,6 +37,26 @@ internal fun readHomeFeedCardSignals(
     )
 }
 
+// 粉版 9.18 和 9.25 的列表状态均为只读字段。给本次收集器构造新值，保留回调和刷新标志。
+internal class FeedStateAdapter(type: Class<*>) {
+    private val items = type.getDeclaredField("a").apply { isAccessible = true }
+    private val flag = type.getDeclaredField("b").apply { isAccessible = true }
+    private val first = type.getDeclaredField("c").apply { isAccessible = true }
+    private val second = type.getDeclaredField("d").apply { isAccessible = true }
+    private val constructor = type.getDeclaredConstructor(
+        List::class.java, first.type, second.type, Boolean::class.javaPrimitiveType,
+    ).apply {
+        require(items.type == List::class.java && flag.type == Boolean::class.javaPrimitiveType)
+        require(first.type.name == "kotlin.jvm.functions.Function1" && second.type == first.type)
+        isAccessible = true
+    }
+
+    fun read(state: Any): List<*>? = items.get(state) as? List<*>
+
+    fun replaceItems(state: Any, filtered: List<*>): Any =
+        constructor.newInstance(filtered, first.get(state), second.get(state), flag.getBoolean(state))
+}
+
 internal class HomeFeedAdHook(
     private val settings: SettingsRepository,
     private val classLoader: ClassLoader,
@@ -62,14 +82,9 @@ internal class HomeFeedAdHook(
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val current = settings.current
                         if (!current.enabled || (!current.hideHomeFeedAds && !current.hideHomeFeedLiveCards)) return
-                        @Suppress("UNCHECKED_CAST")
-                        val items = param.result as? MutableList<Any?> ?: return
-                        filterInPlace(
-                            items,
-                            "parser",
-                            hideAds = current.hideHomeFeedAds,
-                            hideLiveCards = current.hideHomeFeedLiveCards,
-                        )
+                        val items = param.result as? List<*> ?: return
+                        val filtered = filter(items, "parser", current) ?: return
+                        if (method.returnType.isInstance(filtered)) param.result = filtered
                     }
                 },
             )
@@ -80,49 +95,37 @@ internal class HomeFeedAdHook(
     private fun installAdapterSubmissionHook() {
         val collectorClass = XposedHelpers.findClassIfExists(FEED_COLLECTOR_CLASS, classLoader)
             ?: error("Pegasus feed collector class not found")
-        val hooked = XposedBridge.hookAllMethods(
-            collectorClass,
-            "invokeSuspend",
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val current = settings.current
-                    if (!current.enabled || (!current.hideHomeFeedAds && !current.hideHomeFeedLiveCards)) return
-                    val state = runCatching {
-                        XposedHelpers.getObjectField(param.thisObject, "L\$0")
-                    }.getOrNull() ?: return
-                    val items = runCatching {
-                        @Suppress("UNCHECKED_CAST")
-                        XposedHelpers.getObjectField(state, "a") as? MutableList<Any?>
-                    }.getOrNull() ?: return
-                    filterInPlace(
-                        items,
-                        "adapter",
-                        hideAds = current.hideHomeFeedAds,
-                        hideLiveCards = current.hideHomeFeedLiveCards,
-                    )
-                }
-            },
-        )
-        if (hooked.isEmpty()) error("Pegasus feed collector method not found")
-        Log.d("home feed adapter filter hook installed: $FEED_COLLECTOR_CLASS.invokeSuspend")
+        val method = collectorClass.declaredMethods.singleOrNull {
+            it.name == "invoke" && it.parameterCount == 2 && !it.isBridge &&
+                it.parameterTypes[0] != Any::class.java &&
+                it.parameterTypes[1].name == "kotlin.coroutines.Continuation"
+        } ?: error("首页收集器签名不匹配")
+        val adapter = FeedStateAdapter(method.parameterTypes[0])
+        XposedBridge.hookMethod(method, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val current = settings.current
+                if (!current.enabled || (!current.hideHomeFeedAds && !current.hideHomeFeedLiveCards)) return
+                val state = param.args[0] ?: return
+                runCatching {
+                    val items = adapter.read(state) ?: return
+                    val filtered = filter(items, "adapter", current) ?: return
+                    param.args[0] = adapter.replaceItems(state, filtered)
+                }.onFailure { Log.e("首页列表过滤失败，保留原始状态", it) }
+            }
+        })
+        Log.d("home feed adapter filter hook installed: $FEED_COLLECTOR_CLASS.invoke")
     }
 
-    private fun filterInPlace(
-        items: MutableList<Any?>,
-        source: String,
-        hideAds: Boolean,
-        hideLiveCards: Boolean,
-    ) {
-        val outcome = filterHomeFeedResult(items, hideAds, hideLiveCards) { item ->
+    private fun filter(items: List<*>, source: String, current: SettingsSnapshot): List<*>? {
+        val outcome = filterHomeFeedResult(items, current.hideHomeFeedAds, current.hideHomeFeedLiveCards) { item ->
             if (item == null) HomeFeedCardSignals() else readHomeFeedCardSignals(item, XposedHomeFeedReader)
         }
-        if (outcome.removedAds == 0 && outcome.removedLiveCards == 0) return
-        items.clear()
-        items.addAll(outcome.items)
+        if (outcome.removedAds == 0 && outcome.removedLiveCards == 0) return null
         Log.d(
             "home feed cards filtered: source=$source; ads=${outcome.removedAds}; " +
-                "live=${outcome.removedLiveCards}; remaining=${items.size}",
+                "live=${outcome.removedLiveCards}; remaining=${outcome.items.size}",
         )
+        return outcome.items
     }
 
     private object XposedHomeFeedReader : ReflectiveValueReader {

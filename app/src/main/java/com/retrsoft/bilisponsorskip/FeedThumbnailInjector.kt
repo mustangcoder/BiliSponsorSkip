@@ -63,45 +63,66 @@ internal class FeedThumbnailInjector(
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var scrollChangedListener: ViewTreeObserver.OnScrollChangedListener? = null
     private var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+    private var targetsDirty = true
+    private var validateOnDraw = false
     private var scanScheduled = false
     private var flushScheduled = false
-    private var cacheIdentity: String? = null
+    private var lastSettings: SettingsSnapshot? = null
+    private val badgeAttachment = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) = Unit
+        override fun onViewDetachedFromWindow(view: View) = clearBadge(view)
+    }
+
+    fun onSettingsChanged() {
+        if (lastSettings != settings.current) scheduleScan(0)
+    }
 
     private val scanRunnable = Runnable {
         scanScheduled = false
         runCatching { scanVisible() }.onFailure { Log.e("thumbnail scan failed", it) }
     }
-    private val periodicScan = object : Runnable {
-        override fun run() {
-            if (resumed.get() == null) return
-            runCatching { scanVisible() }.onFailure { Log.e("thumbnail periodic scan failed", it) }
-            handler.postDelayed(this, SCAN_INTERVAL_MS)
-        }
-    }
+    private val retryScan = Runnable { scheduleScan(0) }
     private val flushRunnable = Runnable {
         flushScheduled = false
         flushLabelRequests()
     }
 
     fun onActivityResumed(activity: Activity) {
-        if (resumed.get() !== activity) detachRoot(resumed.get())
+        val root = activity.window?.decorView ?: return
+        // Instrumentation 和 ActivityLifecycleCallbacks 都可能报告同一次恢复。
+        if (resumed.get() === activity && decor.get() === root && globalLayoutListener != null) return
+        detachRoot()
         resumed = WeakReference(activity)
-        attachRoot(activity)
-        handler.removeCallbacks(periodicScan)
-        handler.postDelayed(periodicScan, SCAN_INTERVAL_MS)
+        attachRoot(root)
         scheduleScan(0)
     }
 
     fun onActivityPaused(activity: Activity) {
         if (resumed.get() !== activity) return
-        detachRoot(activity)
+        detachRoot()
+    }
+
+    private fun detachRoot() {
         resumed = WeakReference(null)
-        handler.removeCallbacks(periodicScan)
+        handler.removeCallbacks(retryScan)
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(flushRunnable)
         scanScheduled = false
         flushScheduled = false
         pendingBvids.clear()
+        recyclerViews.clear()
+        val observer = decor.get()?.viewTreeObserver
+        if (observer?.isAlive == true) {
+            globalLayoutListener?.let { observer.removeOnGlobalLayoutListener(it) }
+            scrollChangedListener?.let { observer.removeOnScrollChangedListener(it) }
+            preDrawListener?.let { observer.removeOnPreDrawListener(it) }
+        }
+        globalLayoutListener = null
+        scrollChangedListener = null
+        preDrawListener = null
+        decor = WeakReference(null)
+        targetsDirty = true
+        validateOnDraw = false
         clearAllBadges()
     }
 
@@ -116,14 +137,20 @@ internal class FeedThumbnailInjector(
         }
     }
 
-    private fun attachRoot(activity: Activity) {
-        val root = activity.window?.decorView ?: return
+    private fun attachRoot(root: View) {
         decor = WeakReference(root)
         val observer = root.viewTreeObserver
-        val layout = ViewTreeObserver.OnGlobalLayoutListener { scheduleScan() }
+        val layout = ViewTreeObserver.OnGlobalLayoutListener {
+            targetsDirty = true
+            validateOnDraw = true
+            scheduleScan()
+        }
         val scroll = ViewTreeObserver.OnScrollChangedListener { scheduleScan() }
         val preDraw = ViewTreeObserver.OnPreDrawListener {
-            runCatching { validateBadges() }.onFailure { Log.e("thumbnail pre-draw validation failed", it) }
+            if (validateOnDraw) {
+                validateOnDraw = false
+                runCatching { validateBadges() }.onFailure { Log.e("thumbnail pre-draw validation failed", it) }
+            }
             true
         }
         globalLayoutListener = layout
@@ -134,23 +161,9 @@ internal class FeedThumbnailInjector(
         observer.addOnPreDrawListener(preDraw)
     }
 
-    private fun detachRoot(activity: Activity?) {
-        recyclerViews.clear()
-        val root = decor.get()
-        val observer = root?.viewTreeObserver
-        if (observer?.isAlive == true) {
-            globalLayoutListener?.let { observer.removeOnGlobalLayoutListener(it) }
-            scrollChangedListener?.let { observer.removeOnScrollChangedListener(it) }
-            preDrawListener?.let { observer.removeOnPreDrawListener(it) }
-        }
-        globalLayoutListener = null
-        scrollChangedListener = null
-        preDrawListener = null
-        decor = WeakReference(null)
-    }
-
     private fun scheduleScan(delayMs: Long = SCAN_DEBOUNCE_MS) {
         if (resumed.get() == null || scanScheduled) return
+        if (lastSettings === settings.current && (!settings.current.enabled || !settings.current.thumbnailLabels)) return
         scanScheduled = true
         handler.postDelayed(scanRunnable, delayMs)
     }
@@ -159,26 +172,26 @@ internal class FeedThumbnailInjector(
         val activity = resumed.get() ?: return
         if (activity.isFinishing || activity.isDestroyed) return
         val root = decor.get() ?: return
-        val preferences = settings.refresh()
-        if (!preferences.enabled || !preferences.thumbnailLabels) {
-            clearAllBadges()
-            return
-        }
-        val identity = "${preferences.serverUrl}|${preferences.cacheEpoch}|${preferences.cacheEnabled}"
-        if (cacheIdentity != identity) {
-            cacheIdentity = identity
+        val preferences = settings.current
+        if (lastSettings != preferences) {
+            lastSettings = preferences
+            targetsDirty = true
             labelByBvid.clear()
             pendingBvids.clear()
             retryAfter.clear()
             clearAllBadges()
         }
-        refreshTargets(root)
+        if (!preferences.enabled || !preferences.thumbnailLabels) return
+        if (targetsDirty) {
+            refreshTargets(root)
+            targetsDirty = false
+        }
         val now = System.currentTimeMillis()
+        val bounds = Rect()
         for (recycler in recyclerViews.keys.toList()) {
-            if (!recycler.isAttachedToWindow) continue
+            if (!recycler.isAttachedToWindow || !recycler.isShown || !recycler.getGlobalVisibleRect(bounds)) continue
             for (childIndex in 0 until recycler.childCount) {
                 val child = recycler.getChildAt(childIndex) ?: continue
-                val bounds = Rect()
                 val visible = child.isShown && child.width > 0 && child.height > 0 &&
                     child.getGlobalVisibleRect(bounds) && bounds.width() > 0 && bounds.height() > 0
                 if (!visible) continue
@@ -224,7 +237,7 @@ internal class FeedThumbnailInjector(
     }
 
     /**
-     * Runs immediately before every frame. A scrolled View keeps its own overlay (so movement is
+     * Runs before drawing after a layout change. A scrolled View keeps its own overlay (so movement is
      * smooth), but if RecyclerView recycled it for another item, the old badge is removed before
      * that frame can paint it. This replaces fragile host RecyclerView listener proxies.
      */
@@ -270,13 +283,21 @@ internal class FeedThumbnailInjector(
             inFlightBvids += it
         }
         Log.d("video-label batch requested: count=${batch.size}")
+        val requestedSettings = lastSettings
         labels.fetch(batch) { lookup ->
             handler.post {
                 inFlightBvids.removeAll(batch.toSet())
+                if (requestedSettings != settings.current || requestedSettings != lastSettings) {
+                    scheduleScan(0)
+                    return@post
+                }
                 if (settings.current.thumbnailLabels && settings.current.enabled) {
                     lookup.labels.forEach { (bvid, category) -> labelByBvid[bvid] = category }
                     val failedAt = System.currentTimeMillis() + FAILURE_RETRY_MS
                     lookup.failed.forEach { retryAfter[it] = failedAt }
+                    if (lookup.failed.isNotEmpty() && resumed.get() != null) {
+                        handler.postDelayed(retryScan, FAILURE_RETRY_MS)
+                    }
                     Log.d(
                         "video-label batch completed: returned=${lookup.labels.size}; failed=${lookup.failed.size}; " +
                             "labels=${lookup.labels.filterValues { it != null }}",
@@ -337,17 +358,19 @@ internal class FeedThumbnailInjector(
         }.getOrNull()
     }
 
+    private val coverId by lazy { application.resources.getIdentifier("cover", "id", application.packageName) }
+
     private fun findCover(child: View): View? {
-        var result: View? = null
-        forEachView(child) { view ->
-            if (result == null && view.id != View.NO_ID) {
-                val name = runCatching {
-                    view.resources.getResourceEntryName(view.id)
-                }.getOrNull()
-                if (name == "cover") result = view
+        if (coverId != 0) return child.findViewById(coverId)
+        if (child.id != View.NO_ID && runCatching { child.resources.getResourceEntryName(child.id) }.getOrNull() == "cover") {
+            return child
+        }
+        if (child is ViewGroup) {
+            for (index in 0 until child.childCount) {
+                findCover(child.getChildAt(index))?.let { return it }
             }
         }
-        return result
+        return null
     }
 
     private fun isHostRecyclerView(view: View): Boolean {
@@ -370,12 +393,14 @@ internal class FeedThumbnailInjector(
         val drawable = FullVideoLabelDrawable(cover, category.categoryLabel(), settings.current.categoryColor(category, true))
         drawable.bindBounds(cover)
         badges[cover] = BadgeState(bvid, category, drawable)
+        cover.addOnAttachStateChangeListener(badgeAttachment)
         cover.overlay.add(drawable)
         Log.d("thumbnail label applied: $bvid category=$category")
     }
 
     private fun clearBadge(cover: View) {
         val state = badges.remove(cover) ?: return
+        cover.removeOnAttachStateChangeListener(badgeAttachment)
         runCatching { cover.overlay.remove(state.drawable) }
         cover.invalidate()
     }
@@ -387,8 +412,7 @@ internal class FeedThumbnailInjector(
     private data class BadgeState(val bvid: String, val category: String, val drawable: FullVideoLabelDrawable)
 
     private companion object {
-        const val SCAN_DEBOUNCE_MS = 80L
-        const val SCAN_INTERVAL_MS = 750L
+        const val SCAN_DEBOUNCE_MS = 150L
         const val BATCH_WINDOW_MS = 60L
         const val FAILURE_RETRY_MS = 30_000L
     }

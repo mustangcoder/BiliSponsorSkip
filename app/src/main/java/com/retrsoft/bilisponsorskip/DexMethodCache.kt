@@ -66,7 +66,9 @@ internal class DexMethodCache internal constructor(
     /** 缓存文件是否来自同一宿主版本，即是否可以直接复用。 */
     val reused: Boolean = readFromDisk()
 
-    /** 返回 null 表示没有这条记录（需要扫描）；空列表表示扫描过但确实没有命中。 */
+    // 仅对已核对的粉版构建预置方法名，仍由调用方逐项反射校验。其他构建保持原有扫描逻辑。
+    val pink925 = hostPackage == "tv.danmaku.bili" && fingerprint.startsWith("tv.danmaku.bili/9250300/")
+
     fun read(section: String, key: String): List<DexMethodSignature>? =
         if (reused) sections[section]?.get(key) else null
 

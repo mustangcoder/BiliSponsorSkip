@@ -5,6 +5,25 @@ import org.junit.Assert.assertNotSame
 import org.junit.Test
 
 class HomeFeedFilterPolicyTest {
+    private class FeedState(
+        @JvmField val a: List<String>,
+        @JvmField val c: (String) -> Unit,
+        @JvmField val d: ((String) -> Unit)?,
+        @JvmField val b: Boolean,
+    )
+
+    @Test
+    fun filteredCopyLeavesPublishedFeedAndCallbacksIntact() {
+        val original = FeedState(listOf("ad", "video"), {}, null, true)
+        val adapter = FeedStateAdapter(FeedState::class.java)
+        val copy = adapter.replaceItems(original, listOf("video")) as FeedState
+        assertEquals(listOf("ad", "video"), original.a)
+        assertEquals(listOf("video"), copy.a)
+        assertEquals(original.c, copy.c)
+        assertEquals(original.d, copy.d)
+        assertEquals(original.b, copy.b)
+    }
+
     @Test
     fun advertisingAndLiveSwitchesAreIndependent() {
         val feed = mixedFeed()

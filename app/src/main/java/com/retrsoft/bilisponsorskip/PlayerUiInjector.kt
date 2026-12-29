@@ -69,6 +69,7 @@ internal class PlayerUiInjector(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val titleStates = WeakHashMap<TextView, TitleState>()
+    private val pendingTitleResets = WeakHashMap<TextView, TitleState>()
     private val markerStates = WeakHashMap<View, MarkerState>()
     private val loggedProgressClasses = mutableSetOf<String>()
     private val reportedStoryBindings = mutableSetOf<String>()
@@ -78,6 +79,7 @@ internal class PlayerUiInjector(
     private var observedDecor: WeakReference<View>? = null
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var immediateRenderScheduled = false
+    private var layoutRenderPending = false
     private var suppressExpandableTitleHook = false
     private var hostTitleUpdateDepth = 0
 
@@ -92,6 +94,7 @@ internal class PlayerUiInjector(
 
     private val immediateRenderRunnable = Runnable {
         immediateRenderScheduled = false
+        layoutRenderPending = false
         renderSafely()
     }
 
@@ -101,6 +104,7 @@ internal class PlayerUiInjector(
 
     private fun requestImmediateRender() {
         if (immediateRenderScheduled) return
+        if (layoutRenderPending) mainHandler.removeCallbacks(immediateRenderRunnable)
         immediateRenderScheduled = true
         mainHandler.post(immediateRenderRunnable)
     }
@@ -148,29 +152,40 @@ internal class PlayerUiInjector(
     }
 
     private fun render() {
+        // TextView 按通知开始时的监听器数量遍历，必须等回调结束后才能移除。
+        if (pendingTitleResets.isNotEmpty()) {
+            val resets = pendingTitleResets.toList()
+            pendingTitleResets.clear()
+            for ((title, expected) in resets) {
+                if (titleStates[title] === expected) restoreTitle(title)
+            }
+        }
         val activity = resumedActivity?.get()
-        val snapshot = controller.uiSnapshot()
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
             clearTitleLabels()
             clearProgressMarkers()
             return
         }
 
-        if (snapshot.video == null || snapshot.segments.isEmpty()) {
+        val snapshot = controller.uiSnapshot()
+        val showProgress = snapshot.showProgressMarkers && snapshot.durationMs > 0
+        if (snapshot.video == null || snapshot.segments.isEmpty() || (!snapshot.showTitleLabel && !showProgress)) {
             clearTitleLabels()
             clearProgressMarkers()
             return
         }
 
-        if (snapshot.showTitleLabel) renderTitleLabel(activity, snapshot) else clearTitleLabels()
-        if (snapshot.showProgressMarkers && snapshot.durationMs > 0) {
-            renderProgressMarkers(activity, snapshot)
+        val decor = activity.window?.decorView ?: return
+        val views = findAllViews(decor)
+        if (snapshot.showTitleLabel) renderTitleLabel(activity, snapshot, views) else clearTitleLabels()
+        if (showProgress) {
+            renderProgressMarkers(activity, snapshot, views)
         } else {
             clearProgressMarkers()
         }
     }
 
-    private fun renderTitleLabel(activity: Activity, snapshot: SkipController.UiSnapshot) {
+    private fun renderTitleLabel(activity: Activity, snapshot: SkipController.UiSnapshot, views: List<View>) {
         val video = snapshot.video ?: return
         val badge = promotionBadge(snapshot.segments)
         if (badge == null) {
@@ -182,19 +197,17 @@ internal class PlayerUiInjector(
             cachedVideoTitle = null
         }
         val titleId = activity.resources.getIdentifier(TITLE_ID_NAME, "id", activity.packageName)
-        val decor = activity.window?.decorView ?: return
-
+        val allTextViews = views.filterIsInstance<TextView>()
         val detailTitles = if (titleId == 0) {
             emptyList()
         } else {
-            findViewsById(decor, titleId).filterIsInstance<TextView>().filter(::isVideoTitle)
+            allTextViews.filter { it.id == titleId && isVideoTitle(it) }
         }
         detailTitles.firstOrNull()?.text?.toString()?.normalizedTitle()?.takeIf(String::isNotBlank)?.let {
             cachedVideoTitle = it
         }
 
         val expectedTitle = cachedVideoTitle
-        val allTextViews = findAllViews(decor).filterIsInstance<TextView>()
         val playerTitles = allTextViews.filter(::isKnownPlayerTitle).toSet()
         if (expectedTitle.isNullOrBlank() && detailTitles.isEmpty() && playerTitles.isEmpty()) {
             clearTitleLabels()
@@ -363,7 +376,10 @@ internal class PlayerUiInjector(
             override fun afterTextChanged(text: Editable?) {
                 if (suppressExpandableTitleHook || hostTitleUpdateDepth > 0) return
                 // setText does not clear compound drawables when a recycled Story title is rebound.
-                host.get()?.let(::restoreTitle)
+                val view = host.get() ?: return
+                val state = titleStates[view] ?: return
+                if (state.textWatcher !== this) return
+                pendingTitleResets[view] = state
                 requestImmediateRender()
             }
         }.also(title::addTextChangedListener)
@@ -373,7 +389,11 @@ internal class PlayerUiInjector(
         return object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) = requestImmediateRender()
             override fun onViewDetachedFromWindow(view: View) {
-                (view as? TextView)?.let(::restoreTitle)
+                val title = view as? TextView ?: return
+                val state = titleStates[title] ?: return
+                if (state.attachListener !== this) return
+                pendingTitleResets[title] = state
+                requestImmediateRender()
             }
         }.also(title::addOnAttachStateChangeListener)
     }
@@ -458,16 +478,12 @@ internal class PlayerUiInjector(
 
     private fun isKnownPlayerTitle(view: TextView): Boolean = view.javaClass.name in PLAYER_TITLE_CLASSES
 
-    private fun renderProgressMarkers(activity: Activity, snapshot: SkipController.UiSnapshot) {
-        val decor = activity.window?.decorView ?: return
-        val allViews = findAllViews(decor)
-        val primaryViews = allViews
-            .filter { isPlayerProgressView(it) && isRenderableProgressView(it) }
-            .toMutableSet()
-        PROGRESS_ID_NAMES.forEach { idName ->
-            val id = activity.resources.getIdentifier(idName, "id", activity.packageName)
-            if (id == 0) return@forEach
-            findViewsById(decor, id).filterTo(primaryViews, ::isRenderableProgressView)
+    private fun renderProgressMarkers(activity: Activity, snapshot: SkipController.UiSnapshot, allViews: List<View>) {
+        val ids = PROGRESS_ID_NAMES.mapNotNull { name ->
+            activity.resources.getIdentifier(name, "id", activity.packageName).takeIf { it != 0 }
+        }.toSet()
+        val primaryViews = allViews.filterTo(mutableSetOf()) {
+            (it.id in ids || isPlayerProgressView(it)) && isRenderableProgressView(it)
         }
         // International detail pages keep their interactive half-screen SeekBar at 0x0 while
         // controls are collapsed. The player then mounts a dedicated non-interactive progress
@@ -495,7 +511,9 @@ internal class PlayerUiInjector(
             }
         }
 
-        if (activeViews.isEmpty()) logProgressCandidates(decor)
+        if (activeViews.isEmpty() && loggedProgressClasses.add("diagnostic:${activity.javaClass.name}")) {
+            logProgressCandidates(allViews)
+        }
         removeProgressMarkersExcept(activeViews)
     }
 
@@ -566,8 +584,7 @@ internal class PlayerUiInjector(
         parentClass.name.startsWith(PLAYER_FUNCTION_WIDGET_PACKAGE_PREFIX) ||
             parentClass.interfaces.any { it.name == PLAYER_FUNCTION_CONTAINER_INTERFACE }
 
-    private fun logProgressCandidates(decor: View) {
-        val allViews = findAllViews(decor)
+    private fun logProgressCandidates(allViews: List<View>) {
         val playerViewport = findPlayerViewport(allViews)
         allViews.forEach { view ->
             val className = view.javaClass.name
@@ -683,16 +700,6 @@ internal class PlayerUiInjector(
         view.overlay.remove(state.drawable)
     }
 
-    private fun findViewsById(root: View, id: Int): List<View> = buildList {
-        fun visit(view: View) {
-            if (view.id == id) add(view)
-            if (view is ViewGroup) {
-                for (index in 0 until view.childCount) visit(view.getChildAt(index))
-            }
-        }
-        visit(root)
-    }
-
     private fun findAllViews(root: View): List<View> = buildList {
         fun visit(view: View) {
             add(view)
@@ -755,7 +762,11 @@ internal class PlayerUiInjector(
         val decor = activity.window?.decorView ?: return
         if (observedDecor?.get() === decor) return
         stopObservingLayout()
-        val listener = ViewTreeObserver.OnGlobalLayoutListener { requestImmediateRender() }
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            if (immediateRenderScheduled || layoutRenderPending) return@OnGlobalLayoutListener
+            layoutRenderPending = true
+            mainHandler.postDelayed(immediateRenderRunnable, 100L)
+        }
         decor.viewTreeObserver.addOnGlobalLayoutListener(listener)
         observedDecor = WeakReference(decor)
         globalLayoutListener = listener

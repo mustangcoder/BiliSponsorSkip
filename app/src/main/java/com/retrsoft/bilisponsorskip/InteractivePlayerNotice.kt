@@ -62,7 +62,7 @@ internal class BiliPlayerNoticeBridge(
             )
             CaptureHooks(cachedGetters, cachedShowMethods)
         } else {
-            scanner.query { bridge -> scanServiceCaptureHooks(bridge) }.also { scanned ->
+            knownPink925Hooks() ?: scanner.query { bridge -> scanServiceCaptureHooks(bridge) }.also { scanned ->
                 Log.d(
                     "interactive notice methods resolved by dex scan in " +
                         "${SystemClock.elapsedRealtime() - startedAt} ms",
@@ -158,6 +158,48 @@ internal class BiliPlayerNoticeBridge(
         val getterMethods: List<Method>,
         val showMethods: List<Method>,
     )
+
+    // 与 9250300 原包扫描出的 18 个 getter、3 个提示方法逐一对应。任何不匹配均回退到 DexKit。
+    private fun knownPink925Hooks(): CaptureHooks? {
+        if (!cache.pink925) return null
+        return runCatching {
+            val getters = listOf(
+                "com.bilibili.playerbizcommonv2.widget.base.PlayerLockWidget" to "getToastService",
+                "com.bilibili.playerbizcommonv2.widget.base.PlayerProgressTextWidget" to "getToastService",
+                "com.bilibili.playerbizcommonv2.widget.subtitle.SubtitleAndAiWidget" to "getToastService",
+                "ztu2" to "getToastService",
+                "i460\$c8" to "k",
+                "i460\$o5" to "m",
+                "pt32" to "getToastService",
+                "tv.danmaku.biliplayerv2.IPlayerContainer" to "getToastService",
+                "com.bilibili.app.gemini.player.feature.snapshot.GeminiSnapshotGifWidget" to "getToastService",
+                "com.bilibili.app.gemini.player.widget.coin.GeminiPlayerCoinWidget" to "getToastService",
+                "com.bilibili.app.gemini.player.widget.follow.GeminiPlayerFollowCapsuleWidget" to "getToastService",
+                "com.bilibili.app.gemini.player.widget.follow.GeminiPlayerFollowWithFaceWidget" to "getToastService",
+                "com.bilibili.app.gemini.player.widget.forward.GeminiSeekForwardOrBackwardWidget" to "getToastService",
+                "com.bilibili.app.gemini.player.widget.like.GeminiPlayerLikeWidget" to "getToastService",
+                "com.bilibili.app.gemini.player.widget.progress.GeminiProgressTextWidget" to "getToastService",
+                "com.bilibili.app.gemini.ugc.feature.GeminiPlayerDislikeWidget" to "getToastService",
+                "com.bilibili.app.gemini.ugc.feature.actions.GeminiPlayerFavoriteWidget" to "getMToastService",
+                "sh42" to "l",
+            ).map { (owner, name) ->
+                Class.forName(owner, false, classLoader).getDeclaredMethod(name).also {
+                    require(it.returnType == serviceInterface)
+                }
+            }
+            val shows = listOf(
+                "tv.danmaku.biliplayerimpl.toast.ToastService",
+                "tv.danmaku.biliplayerv2.service.IToastService",
+                "com.bilibili.bangumi.logic.page.detail.service.BangumiPlayerContainerService",
+            ).map { owner ->
+                Class.forName(owner, false, classLoader).getDeclaredMethod(showMethod.name, playerToastClass).also {
+                    require(it.returnType == Void.TYPE)
+                }
+            }
+            Log.d("粉版 9.25.0 播放提示方法校验通过，跳过 DexKit 扫描")
+            CaptureHooks(getters, shows)
+        }.onFailure { Log.e("预置提示方法不匹配，重新扫描", it) }.getOrNull()
+    }
 
     /** 只做查询，不挂 Hook：结果要能直接写进缓存，供后续启动复用。 */
     private fun scanServiceCaptureHooks(bridge: DexKitBridge): CaptureHooks {

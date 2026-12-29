@@ -20,6 +20,15 @@ class DexMethodCacheTest {
     private val classLoader: ClassLoader = DexMethodCacheTest::class.java.classLoader!!
 
     @Test
+    fun precomputedMethodsOnlyApplyToTheVerifiedPinkBuild() {
+        val file = java.io.File("build/missing-dex-cache.json")
+        val key = "tv.danmaku.bili/9250300/1/2/3"
+        assertTrue(DexMethodCache(file, "tv.danmaku.bili", key).pink925)
+        assertFalse(DexMethodCache(file, "tv.danmaku.bili", "tv.danmaku.bili/9250301/1/2/3").pink925)
+        assertFalse(DexMethodCache(file, "com.bilibili.app.in", key).pink925)
+    }
+
+    @Test
     fun restoresMethodFromCachedSignature() {
         val seek = FakePlayer::class.java.getDeclaredMethod(
             "seekTo",
