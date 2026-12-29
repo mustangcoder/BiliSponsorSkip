@@ -45,6 +45,9 @@ def upload(client, q, owner, folder):
         if jobs and total + row["duration"] > 24 * 3600000:
             break
         jid = row["id"]
+        with q.db() as db:
+            if not db.execute("SELECT 1 FROM jobs WHERE id=? AND status='gpu_wait'", (jid,)).fetchone():
+                continue
         dest = folder / (jid + ".m4a")
         try:
             audio(client, row["video"], row["cid"], dest)
@@ -53,11 +56,14 @@ def upload(client, q, owner, folder):
             with q.db(True) as db:
                 if time.time() - row["created"] >= 86400:
                     db.execute(
-                        "UPDATE jobs SET status='failed',error='media_failed',updated=? WHERE id=?",
+                        "UPDATE jobs SET status='failed',error='media_failed',updated=? WHERE id=? AND status='gpu_wait'",
                         (time.time(), jid),
                     )
                 else:
-                    db.execute("UPDATE jobs SET updated=? WHERE id=?", (time.time() + 1800, jid))
+                    db.execute(
+                        "UPDATE jobs SET updated=? WHERE id=? AND status='gpu_wait'",
+                        (time.time() + 1800, jid),
+                    )
             log.warning("批量音频下载失败 type=%s", type(exc).__name__)
             continue
         size += dest.stat().st_size
@@ -66,6 +72,11 @@ def upload(client, q, owner, folder):
             break
         jobs.append(jid)
         total += row["duration"]
+    with q.db() as db:
+        waiting = {r[0] for r in db.execute("SELECT id FROM jobs WHERE status='gpu_wait'")}
+    for jid in set(jobs) - waiting:
+        (folder / (jid + ".m4a")).unlink()
+    jobs = [jid for jid in jobs if jid in waiting]
     if not jobs:
         return
     batch = secrets.token_hex(10)
@@ -77,15 +88,34 @@ def upload(client, q, owner, folder):
     (folder / "dataset-metadata.json").write_text(json.dumps(meta))
     cli("datasets", "create", "-p", str(folder), "-q")
     with q.db(True) as db:
-        db.execute("INSERT INTO gpu_batch VALUES(?, 'data', ?)", (batch, json.dumps(jobs)))
-        db.executemany("UPDATE jobs SET status='gpu_running' WHERE id=?", [(i,) for i in jobs])
+        # 上传期间也允许播放接管，不得将已转交 CPU 的任务改回 GPU。
+        pending = [
+            jid
+            for jid in jobs
+            if db.execute(
+                "UPDATE jobs SET status='gpu_running' WHERE id=? AND status='gpu_wait'", (jid,)
+            ).rowcount
+        ]
+        if pending:
+            db.execute("INSERT INTO gpu_batch VALUES(?, 'data', ?)", (batch, json.dumps(pending)))
 
 
 def ingest(q, batch, jobs, output):
-    if not output.get("gpu") or set(output["jobs"]) != set(jobs):
-        raise ValueError("GPU 回执与批次不匹配")
     with q.db(True) as db:
+        expected = {
+            row[0]
+            for row in db.execute(
+                """SELECT j.id FROM json_each(?) x JOIN jobs j
+               ON j.id=x.value WHERE j.status='gpu_running'""",
+                (json.dumps(jobs),),
+            )
+        }
+        returned = set(output["jobs"])
+        if not output.get("gpu") or not expected.issubset(returned) or not returned.issubset(jobs):
+            raise ValueError("GPU 回执与批次不匹配")
         for jid in jobs:
+            if jid not in expected:
+                continue
             row = db.execute(
                 "SELECT duration FROM jobs WHERE id=? AND status='gpu_running'", (jid,)
             ).fetchone()
@@ -147,11 +177,29 @@ def advance(client, q, owner):
             }
             (folder / "kernel-metadata.json").write_text(json.dumps(meta))
             src = (Path(__file__).resolve().parents[1] / "kaggle/transcribe.py").read_text()
-            files = {jid: jid + ".m4a" for jid in jobs}
-            (folder / "transcribe.py").write_text(src + "\nrun(" + json.dumps(files) + ")\n")
-            # 先记下投递意图。回包丢失时只查该唯一版本，绝不在排队中重复投递。
+            url = os.environ.get("GPU_DISPATCH_URL")
+            ticket = secrets.token_hex(32) if url else None
+            ca = Path(os.environ.get("GPU_DISPATCH_CA", "ca.crt")).read_text() if url else None
             with q.db(True) as db:
-                db.execute("UPDATE gpu_batch SET stage='submitted' WHERE id=?", (batch,))
+                jobs = [
+                    jid
+                    for jid in jobs
+                    if db.execute("SELECT 1 FROM jobs WHERE id=? AND status='gpu_running'", (jid,)).fetchone()
+                ]
+                if not jobs:
+                    db.execute("DELETE FROM gpu_batch WHERE id=?", (batch,))
+                    return
+                files = {jid: jid + ".m4a" for jid in jobs}
+                # 仅附带本批次领取凭据和公开 CA，无手机或协调器访问令牌。
+                args = repr((files, url, ca, batch, ticket)) if url else repr((files,))
+                (folder / "transcribe.py").write_text(src + "\nrun(*" + args + ")\n")
+                if not db.execute(
+                    "UPDATE gpu_batch SET stage='submitted',jobs=? WHERE id=? AND stage='data'",
+                    (json.dumps(jobs), batch),
+                ).rowcount:
+                    return
+                if ticket:
+                    db.execute("INSERT INTO gpu_dispatch(batch,ticket) VALUES(?,?)", (batch, ticket))
             cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4", "--timeout", "7200")
             return
         status = cli("kernels", "status", kernel + "/1").upper()
@@ -170,7 +218,7 @@ def advance(client, q, owner):
         elif any("KERNELWORKERSTATUS." + s in status for s in ("ERROR", "CANCEL", "FAIL")):
             with q.db(True) as db:
                 db.executemany(
-                    "UPDATE jobs SET status='failed',error='gpu_failed',updated=? WHERE id=?",
+                    "UPDATE jobs SET status='failed',error='gpu_failed',updated=? WHERE id=? AND status='gpu_running'",
                     [(time.time(), j) for j in jobs],
                 )
                 db.execute("DELETE FROM gpu_batch WHERE id=?", (batch,))

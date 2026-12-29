@@ -100,7 +100,38 @@ def transcribe(model, path):
     return {"duration": round(len(samples) / 16), "lines": lines}
 
 
-def run(inputs):
+def claim(inputs, url, ca, batch, ticket):
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as folder:
+        cert = Path(folder) / "ca.pem"
+        cert.write_text(ca)
+        for attempt in range(4):
+            try:
+                resp = requests.post(
+                    url,
+                    json={"batch": batch, "ticket": ticket},
+                    verify=str(cert),
+                    timeout=12,
+                    allow_redirects=False,
+                )
+                resp.raise_for_status()
+                accepted = resp.json()["jobs"]
+                if not isinstance(accepted, list) or not set(accepted).issubset(inputs):
+                    raise ValueError("领取清单不匹配")
+                return {jid: inputs[jid] for jid in accepted}
+            except requests.RequestException:
+                if attempt == 3:
+                    raise
+                time.sleep(2**attempt)
+
+
+def run(inputs, url=None, ca=None, batch=None, ticket=None):
+    if url:
+        inputs = claim(inputs, url, ca, batch, ticket)
+        if not inputs:
+            Path("/kaggle/working/transcripts.json").write_text(json.dumps({"gpu": "skipped", "jobs": {}}))
+            return
     start = time.time()
     os.environ.update(USE_TF="0", USE_FLAX="0", HF_HUB_OFFLINE="1", OMP_NUM_THREADS="2")
     MODEL.mkdir(exist_ok=True)

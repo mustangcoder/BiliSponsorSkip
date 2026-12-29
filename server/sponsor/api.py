@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .detection import Utterance, detect
 from .gpu import run_gpu
 from .media import SourceError, prepare, resolve
-from .queue import Queue
+from .queue import GpuStart, Queue
 from .watch import ScanError, community, run_watcher
 
 log = logging.getLogger("uvicorn.error")
@@ -122,6 +122,8 @@ def create_app(*, schedule=True):
     check_community = os.environ.get("COMMUNITY_FIRST") == "1" and not asr_only
     watch = os.environ.get("WATCH_ENABLED") == "1" and not asr_only
     if watch:
+        if os.environ.get("GPU_DISPATCH_URL") and not os.environ["GPU_DISPATCH_URL"].startswith("https://"):
+            raise ValueError("GPU 领取端点必须使用 HTTPS")
         uid = os.environ["WATCH_UID"]
         session_file = os.environ["WATCH_SESSION_FILE"]
         owner = os.environ["WATCH_KAGGLE_OWNER"]
@@ -194,16 +196,24 @@ def create_app(*, schedule=True):
     def health():
         return {"ok": True}
 
+    @app.post("/internal/gpu/start", dependencies=auth(app_key))
+    def start_gpu(body: GpuStart):
+        jobs = state.queue.claim_gpu(body.batch, body.ticket)
+        if jobs is None:
+            raise HTTPException(403, "invalid_dispatch")
+        log.info("GPU 领取批次 jobs=%d", len(jobs))
+        return {"jobs": jobs}
+
     @app.post("/v1/jobs", dependencies=auth(app_key))
     def submit(req: RequestVideo):
         if req.cid and req.page is None:
-            cached = state.queue.cached(req.videoId, req.cid)
+            cached = state.queue.cached(req.videoId, req.cid, playback=not asr_only)
             if cached:
                 return cached
         try:
             cid, duration = resolve(state.http, req.videoId, req.cid, req.page)
             if check_community and req.videoId.startswith("BV"):
-                cached = state.queue.cached(req.videoId, cid)
+                cached = state.queue.cached(req.videoId, cid, playback=not asr_only)
                 if cached:
                     return cached
                 hits = community(state.http, req.videoId).get(cid, [])
@@ -228,7 +238,7 @@ def create_app(*, schedule=True):
                         "processedMs": length,
                         "error": None,
                     }
-            return state.queue.submit(req.videoId, cid, duration)
+            return state.queue.submit(req.videoId, cid, duration, playback=not asr_only)
         except ScanError as exc:
             raise HTTPException(503, "community_unavailable") from exc
         except SourceError as exc:

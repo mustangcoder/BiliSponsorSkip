@@ -13,6 +13,8 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from sponsor.queue import GpuStart
+
 
 class Video(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -58,12 +60,17 @@ def create_mobile(upstream, binding, invite_hash):
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
-            raise HTTPException(code if code in (404, 422, 429, 503) else 502) from None
+            raise HTTPException(code if code in (403, 404, 422, 429, 503) else 502) from None
         except httpx.HTTPError:
             raise HTTPException(502) from None
         return Response(
             content=resp.content, media_type="application/json", headers={"Cache-Control": "no-store"}
         )
+
+    @app.post("/v1/gpu/start")
+    def start_batch(body: GpuStart):
+        # 这个入口只允许凭限批次的随机票据取回匿名任务号。校验与领取由协调器原子完成。
+        return forward("/internal/gpu/start", body.model_dump())
 
     @app.post("/v1/pair", status_code=204)
     def pair(authorization: str = Header(""), x_enrollment: str = Header("")):
