@@ -109,7 +109,7 @@ class Queue:
                 (time.time() - TTL, time.time() - TEXT_TTL),
             )
 
-    def next_job(self):
+    def next_job(self, *, asr_only=False):
         with self.db() as db:
             # 每个任务只取第一个缺口。其他视频仍可以转录、分析或返回结果。
             active = db.execute("""
@@ -118,7 +118,10 @@ class Queue:
                 FROM jobs WHERE status='transcribing' ORDER BY rowid
             """).fetchall()
             for job in active:
+                # 5 分钟以内的正片可一次读完，避免把半段教程误当植入或重复发送同一段。
                 step = 240000 if job["processed"] else 90000
+                if not asr_only and job["duration"] <= 300000:
+                    step = job["duration"]
                 if (
                     job["gap"] is None
                     or job["gap"] - job["processed"] >= step

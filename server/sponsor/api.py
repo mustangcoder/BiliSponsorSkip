@@ -38,18 +38,24 @@ def analyze(state, job, lines, end, done):
     watermark = job["processed"] - 300000
     old = json.loads(job["segments"])
     window = [line for line in lines if line.end > watermark]
-    fresh = detect(state.http, window, state.key, state.model)
+    scope = "完整分 P" if done and watermark <= 0 else "长视频局部，含回看上下文"
+    fresh = detect(state.http, window, state.key, state.model, scope)
     for ad in fresh:
         if not done and ad["endMs"] >= end - 2000:
             continue
         if not any(a["startMs"] < ad["endMs"] and ad["startMs"] < a["endMs"] for a in old):
             old.append(ad)
+    # 合并去重后以整个分 P 的时长为分母。过长时宁可保留正片，也不能裁到阈值伪造边界。
+    covered = sum(item["endMs"] - item["startMs"] for item in old)
+    if 2 * covered > job["duration"]:
+        log.warning("暂不自动跳过 job=%s covered_ms=%d duration_ms=%d", job["id"], covered, job["duration"])
+        return []
     return sorted(old, key=lambda a: a["startMs"])
 
 
 def tick(state):
     q = state.queue
-    job = q.next_job()
+    job = q.next_job(asr_only=getattr(state, "asr_only", False))
     if not job:
         return
     jid = job["id"]

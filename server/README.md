@@ -91,7 +91,7 @@ curl -fsS -H "Authorization: Bearer $CLIENT_TOKEN" \
 把首次响应的 jobId 赋给 JOB_ID。videoId 接受 BV 号或 av 加数字，CID 传字符串。单 P 可省略 CID；多 P 指定 cid 或从 1 开始的整数 page，否则返回 422 page_required。传入 CID 也会在首次解析时校验归属。仅支持公开 DASH 音轨，不传 B 站 Cookie，不请求登录权限。单个分 P 最长 2 小时，音轨不超过 128 MiB。
 
 - queued 正在排队或获取音频，transcribing 表示转录或分析中。processedMs 为已分析的连续进度，允许先返回部分片段。只有 ready 且 segments 为空才表示分析完毕未找到广告。
-- 首批连续音频达到 90 秒后分析，此后每增加约 240 秒及结束时分析一次。回看前 300 秒处理跨窗口广告。DeepSeek 使用 [JSON 输出](https://api-docs.deepseek.com/zh-cn/guides/json_mode/)，仅选首尾短句编号。程序按词级时间戳换算成 startMs、endMs。无效区间、截断或持续空响应按失败处理。
+- 批量固定整 P 分析。按需转录的分 P 在 5 分钟以内（含）时，转录完成后一次分析。更长的分 P 在首批连续音频达到 90 秒后分析，此后每增加约 240 秒及结束时分析一次，回看前 300 秒处理跨窗口广告。DeepSeek 使用 [JSON 输出](https://api-docs.deepseek.com/zh-cn/guides/json_mode/)，仅选首尾短句编号。程序按词级时间戳换算成 startMs、endMs。无效区间、截断或持续空响应按失败处理。只识别可独立剪除的第三方商业植入，自有课程、商品主题和教程不作为可跳过片段。去重合并后，候选区间累计超过分 P 总时长的一半时，本次返回空区间并记录警告，不截断广告凑阈值。
 - CPU 任务最多同时保留两个运行中的视频，待处理与运行合计上限 12 个。分片租约 90 秒，最多领取三次。未收到转录进展超过 5 分钟会失败。失败时查看 error 和服务端对应 job 日志。时间戳依赖识别质量，不识别纯画面广告，不进行视频镜头校正。
 - Android 只把 AI 片段合并到播放和进度条，保留最短片段时长、快进设置和重复跳过保护。社区结果重叠时整段忽略对应 AI 结果。
 
@@ -112,3 +112,7 @@ ruff check sponsor tests kaggle
 沿用 POST /v1/jobs 提交视频，GET /v1/jobs/{jobId} 查询进度。仅转录模式完成后返回 `transcribed`，用相同客户端令牌 GET /v1/jobs/{jobId}/transcript 取回 `lines`。每项的 start 和 end 为对应分 P 起点算起的毫秒数，text 为识别文字。未完成时返回 409，转录完成一小时后不可读并在下次定时清理时删除。节点令牌不能读取转录结果。此模式不向 Android 提供广告判定。
 
 转录节点可用 WORKER_ID 设置日志标识。使用双向 TLS 时，WORKER_CA 指向服务端 CA 证书，WORKER_CERT 和 WORKER_KEY 分别指向本节点的客户端证书和私钥。协调器需配置 Uvicorn 的 `--ssl-keyfile`、`--ssl-certfile`、`--ssl-ca-certs` 和 `--ssl-cert-reqs 2`。不要将私钥和令牌放进 APK、源码或分发压缩包。
+
+### 任务复用
+
+单协调器下，关注批次和手机按需请求共用 SQLite。按视频标识和 CID 唯一，写入前使用 BEGIN IMMEDIATE 串行检查。排队、处理中和成功结果（含无广告）复用同一任务。批量已开始时手机会等该任务完成，不另启 CPU 任务。社区直接命中不调用模型。不同 CID、不同标识形式（如 av 和 BV）及失败超过 60 秒的重新提交不保证复用。长视频重叠窗口、请求重试、模型已回复但进程在入库前中断的情况，可能再次消耗推理额度。
