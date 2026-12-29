@@ -36,6 +36,28 @@ class HostHookCompatibilityTest {
         assertFalse(isComposeBottomStateClass(Any::class.java))
     }
 
+    @Test
+    fun pink925RequiresBothPublishAndRefreshFields() {
+        assertTrue(isComposeBottomStateClass(PinkFrame::class.java, ComposeTabLayout.PINK_925))
+        assertFalse(isComposeBottomStateClass(ComposeState::class.java, ComposeTabLayout.PINK_925))
+        assertFalse(isComposeBottomStateClass(ReusedState::class.java, ComposeTabLayout.PINK_925))
+    }
+
+    class PinkTabData(@JvmField val a: String, @JvmField val c: String)
+
+    class PinkTab(
+        @JvmField val a: PinkTabData,
+        @JvmField val n: Boolean,
+        @JvmField val o: Boolean,
+    )
+
+    class PinkFrame(
+        @JvmField val a: List<PinkTab>,
+        val b: List<Any>,
+        val c: List<Any>,
+        val d: List<Any>,
+    )
+
     class ReusedParser {
         fun invoke(value: Any): Any = value
     }

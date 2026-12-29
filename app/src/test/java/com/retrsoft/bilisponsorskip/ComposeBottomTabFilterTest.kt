@@ -9,6 +9,31 @@ import org.junit.Test
 
 class ComposeBottomTabFilterTest {
     @Test
+    fun pink925UsesPublishFlagAndNeverTreatsRefreshOrReportIdAsPublish() {
+        val home = FakeState()
+        val mall = FakeState()
+        val publish = FakeState()
+        val data = List(3) { FakeTabData() }
+        val reader = FakeReader(
+            mapOf(
+                home to mapOf("a" to data[0], "n" to false, "o" to true),
+                mall to mapOf("a" to data[1], "n" to false, "o" to false),
+                publish to mapOf("a" to data[2], "n" to true, "o" to false),
+                data[0] to mapOf("a" to "home", "c" to "bilibili://main/home", "h" to "publish"),
+                data[1] to mapOf("a" to "mall", "c" to "bilibili://mall/homepage", "h" to "会员购Bottom"),
+                data[2] to mapOf("a" to "other", "c" to null, "h" to "other"),
+            ),
+        )
+        val items = listOf(home, publish, mall)
+        val identity = { item: FakeState -> readComposeBottomTabIdentity(item, reader, ComposeTabLayout.PINK_925) }
+        assertEquals(listOf(home), filterComposeBottomTabs(items, SettingsSnapshot(), identity))
+        assertEquals(listOf(home, mall), filterComposeBottomTabs(items, SettingsSnapshot(hideBottomMallTab = false), identity))
+        assertEquals(listOf(home, publish), filterComposeBottomTabs(items, SettingsSnapshot(hideBottomPublishTab = false), identity))
+        assertEquals("mall", identity(mall)?.tabId)
+        assertEquals(3, items.size)
+    }
+
+    @Test
     fun readsIdentityFromComposeStateAndTabData() {
         val tabData = FakeTabData()
         val state = FakeState()

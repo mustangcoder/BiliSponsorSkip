@@ -6,15 +6,22 @@ internal data class BottomTabIdentity(
     val publishType: Boolean = false,
 )
 
+// 粉版 9.25 的 o 为刷新提示，n 才是发布标志。不同宿主不能混读。
+internal enum class ComposeTabLayout(val tabIdField: String, val publishField: String) {
+    LEGACY("h", "o"),
+    PINK_925("a", "n"),
+}
+
 internal fun readComposeBottomTabIdentity(
     state: Any,
     reader: ReflectiveValueReader,
+    layout: ComposeTabLayout = ComposeTabLayout.LEGACY,
 ): BottomTabIdentity? = runCatching {
     val tabData = reader.field(state, "a") ?: return null
     BottomTabIdentity(
-        tabId = reader.field(tabData, "h") as? String,
+        tabId = reader.field(tabData, layout.tabIdField) as? String,
         uri = reader.field(tabData, "c") as? String,
-        publishType = reader.field(state, "o") == true,
+        publishType = reader.field(state, layout.publishField) == true,
     )
 }.getOrNull()
 
