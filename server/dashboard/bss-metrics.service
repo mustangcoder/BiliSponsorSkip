@@ -1,0 +1,12 @@
+[Unit]
+Description=Collect read-only BiliSponsorSkip metrics
+After=bss-api.service
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bss-board
+Group=bss-view
+UMask=0027
+EnvironmentFile=/opt/bss-board/private/peers.env
+ExecStart=/usr/bin/python3 -B collect.py
+TimeoutStartSec=45
+Nice=10

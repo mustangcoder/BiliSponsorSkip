@@ -1,0 +1,18 @@
+[Unit]
+Description=Resolve public Bilibili titles
+After=bss-metrics.service
+[Service]
+Type=oneshot
+DynamicUser=yes
+Group=bss-view
+StateDirectory=bss-metadata
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+WorkingDirectory=/opt/bss-board
+ExecStart=/opt/bili-sponsor-asr/.venv/bin/python -B metadata.py
+TimeoutStartSec=450
+Nice=15

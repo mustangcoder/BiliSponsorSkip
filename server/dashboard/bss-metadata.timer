@@ -1,0 +1,7 @@
+[Unit]
+Description=Public video metadata refresh
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=5min
+[Install]
+WantedBy=timers.target

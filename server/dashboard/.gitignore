@@ -1,0 +1,16 @@
+# 仅部署机使用的凭证、配置和采集结果
+private/
+certenv/
+acme/
+acme-work/
+acme-logs/
+*.env
+*.key
+*.crt
+*.pem
+*.token
+credentials.json
+snapshot.json
+snapshot.tmp
+titles.json
+titles.tmp

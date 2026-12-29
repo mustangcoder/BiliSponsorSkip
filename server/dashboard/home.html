@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0c1218"><title>运行看板 · BiliSponsorSkip</title><link rel="icon" href="/assets/logo.svg"><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/app.js"></script></head>
+<body>
+<header><div class="top"><div class="brand"><img alt="" src="/assets/logo.svg">BiliSponsorSkip</div><span id="live" class="tag">正在连接</span><div class="right"><span id="clock"></span><button id="refresh">↻ 刷新</button><button id="logout">退出</button></div></div></header>
+<main>
+<div id="warning" hidden role="alert"></div>
+<div class="heading"><div><h1>广告识别看板</h1><p id="range">正在读取协调器快照…</p></div>
+<nav id="period" aria-label="统计范围"><button data-span="last" class="on">昨晚</button><button data-span="today">今天</button><button data-span="day">近 24 小时</button><button data-span="week">近 7 天</button></nav></div>
+<div id="kpi" class="metrics"></div>
+<div class="grid">
+<section><div class="line"><h2>每小时完成量</h2><div class="legend"><i></i>已完成<i></i>有广告</div></div>
+<div id="chart"></div>
+<div id="breakdown" class="foot"></div></section>
+<section><div class="line"><h2>当前队列</h2><span id="status" class="tag"></span></div><div id="queue"></div></section>
+</div>
+<div class="nodes" id="nodes"></div>
+<section class="records">
+<div class="line filters"><nav id="tabs" aria-label="记录"><button class="on" data-tab="jobs">识别结果</button><button data-tab="doing">当前任务</button><button data-tab="scan">扫描记录</button><button data-tab="error">异常事件</button></nav><div id="tools"><input id="filter" placeholder="搜索标题、UP 主或 BV 号" aria-label="搜索视频"><label><input type="checkbox" id="ads" checked>仅有广告</label><label><input type="checkbox" id="long">标记过半</label></div></div>
+<div id="table"></div><div class="line" id="pages"></div>
+</section>
+<details class="help"><summary>数据口径与更新频率</summary>
+<p>以北京时间计算，昨晚为前一日 18:00 至当日 06:00。统计已完整分析并保存的分 P，按完成时间归属。社区已有标记、仅转录、失败或尚未完成的任务不计入。AI 判断可能有误，区间按分 P 起点计时。「标记过半」表示标记时长超过片长 50%，仅用于筛选复核，不影响跳过逻辑。</p>
+<p>转录来源按协调器日志归类。有分片准备或领取记录的为 CPU，只有完整分析记录的归入 GPU。节点连接按协调器观察到的 TCP 来源地址判断，地址变化时可能显示未观测到。领取量包含重试和纯转录任务。异常事件与最终失败任务数可能不同。</p>
+<p>每 45 秒采集一次，页面每分钟自动更新。任务结果来自持久库，扫描和异常来自近 8 天内保留的系统日志。部分已清理的失败任务无法再关联视频。当前队列不受所选统计时间影响。</p></details>
+<footer>只读访问 · 北京时间 UTC+8 · 不含转录原文</footer></main></body></html>

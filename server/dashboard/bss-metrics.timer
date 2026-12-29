@@ -1,0 +1,8 @@
+[Unit]
+Description=BiliSponsorSkip snapshot refresh
+[Timer]
+OnActiveSec=3s
+OnUnitInactiveSec=45s
+AccuracySec=3s
+[Install]
+WantedBy=timers.target

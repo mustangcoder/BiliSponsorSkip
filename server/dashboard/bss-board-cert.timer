@@ -1,0 +1,8 @@
+[Unit]
+Description=Dashboard certificate check twice daily
+[Timer]
+OnCalendar=*-*-* 01,13:20:00
+RandomizedDelaySec=1800
+Persistent=yes
+[Install]
+WantedBy=timers.target

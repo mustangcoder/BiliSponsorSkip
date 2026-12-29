@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew dashboard TLS certificate
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bss-board
+PrivateTmp=yes
+UMask=0077
+ExecStart=/opt/bss-board/certenv/bin/certbot renew -q --non-interactive --no-random-sleep-on-renew --config-dir /opt/bss-board/acme --work-dir /opt/bss-board/acme-work --logs-dir /opt/bss-board/acme-logs --deploy-hook /opt/bss-board/renew.sh
