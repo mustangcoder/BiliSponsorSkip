@@ -88,3 +88,37 @@ def test_community_stops_on_demand_ai(tmp_path, monkeypatch):
         r = c.post("/v1/jobs", headers={"Authorization": "Bearer " + "a" * 32}, json=body).json()
         assert r["source"] == "community" and r["status"] == "ready" and r["segments"][0]["startMs"] == 259596
         assert app.state.queue.next_job() is None
+
+
+def test_tv_enrollment_is_opt_in_and_separate_from_phone(tmp_path):
+    phone_path = tmp_path / "device"
+    phone_path.write_text(hashlib.sha256(token.encode()).hexdigest())
+    phone_invite = hashlib.sha256(invite.encode()).hexdigest()
+    tv_invite = "d" * 64
+    tv_hash = hashlib.sha256(tv_invite.encode()).hexdigest()
+    tv = {"Authorization": "Bearer " + "c" * 64, "X-BSS-Device": "tv"}
+    tv_pair = {**tv, "X-Enrollment": tv_invite}
+
+    def reply(req):
+        assert "x-bss-device" not in req.headers
+        assert "x-enrollment" not in req.headers
+        return httpx.Response(200, json={"status": "queued"})
+
+    def client():
+        return httpx.Client(transport=httpx.MockTransport(reply), base_url="https://localhost")
+
+    with TestClient(create_mobile(client(), phone_path, phone_invite)) as api:
+        assert api.post("/v1/pair", headers=tv_pair).status_code == 403
+        assert api.post("/v1/jobs", headers=auth, json=body).status_code == 200
+    for _ in range(2):
+        with TestClient(create_mobile(client(), phone_path, phone_invite, tv_hash)) as api:
+            assert api.post("/v1/pair", headers={**pair, "X-BSS-Device": "tv"}).status_code in (401, 403)
+            assert api.post("/v1/pair", headers=tv_pair).status_code == 204
+            assert api.post("/v1/jobs", headers=tv, json=body).status_code == 200
+            assert api.get("/v1/jobs/" + "1" * 32, headers=tv).status_code == 200
+            assert api.post("/v1/jobs", headers=auth, json=body).status_code == 200
+            assert api.post("/v1/jobs", headers={"Authorization": tv["Authorization"]}, json=body).status_code == 403
+            assert api.post("/v1/jobs", headers={**auth, "X-BSS-Device": "tv"}, json=body).status_code == 403
+            assert api.post("/v1/pair", headers={**tv_pair, "Authorization": "Bearer " + "e" * 64}).status_code == 403
+    assert phone_path.read_text() == hashlib.sha256(token.encode()).hexdigest()
+    assert (tmp_path / "device-tv").read_text() == hashlib.sha256(("c" * 64).encode()).hexdigest()

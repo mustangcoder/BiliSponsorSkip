@@ -1,4 +1,4 @@
-"""单人手机入口，公开两条广告任务接口，内部使用专用双向 TLS 证书。"""
+"""个人手机和电视入口，公开两条广告任务接口，内部使用专用双向 TLS 证书。"""
 
 import hashlib
 import os
@@ -22,10 +22,15 @@ class Video(BaseModel):
     cid: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
 
 
-def create_mobile(upstream, binding, invite_hash):
+def create_mobile(upstream, binding, invite_hash, tv_invite_hash=""):
     guard = threading.Lock()
     if not re.fullmatch("[a-f0-9]{64}", invite_hash):
         raise ValueError("配对配置无效")
+
+    if tv_invite_hash and (
+        not re.fullmatch("[a-f0-9]{64}", tv_invite_hash) or tv_invite_hash == invite_hash
+    ):
+        raise ValueError("电视需要独立配对码")
 
     @asynccontextmanager
     async def lifespan(app):
@@ -36,23 +41,32 @@ def create_mobile(upstream, binding, invite_hash):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
-    def check(auth, invite=""):
+    def check(auth, device_type, invite=""):
+        # 旧手机不发送设备类型，沿用已有绑定。电视不能占用手机名额。
+        if device_type == "tv" and tv_invite_hash:
+            path = binding.with_name(binding.name + "-tv")
+            expected = tv_invite_hash
+        elif device_type == "":
+            path = binding
+            expected = invite_hash
+        else:
+            raise HTTPException(403)
         if not re.fullmatch("Bearer [a-f0-9]{64}", auth):
             raise HTTPException(401)
         device = hashlib.sha256(auth[7:].encode()).hexdigest()
         with guard:
-            if binding.exists():
-                if not secrets.compare_digest(binding.read_text().strip(), device):
+            if path.exists():
+                if not secrets.compare_digest(path.read_text().strip(), device):
                     raise HTTPException(403)
                 return
             if not invite or not secrets.compare_digest(
-                hashlib.sha256(invite.encode()).hexdigest(), invite_hash
+                hashlib.sha256(invite.encode()).hexdigest(), expected
             ):
                 raise HTTPException(401)
-            temp = binding.with_suffix(".tmp")
+            temp = path.with_suffix(".tmp")
             temp.write_text(device)
             temp.chmod(0o600)
-            temp.replace(binding)
+            temp.replace(path)
 
     def forward(path, body=None):
         try:
@@ -73,18 +87,20 @@ def create_mobile(upstream, binding, invite_hash):
         return forward("/internal/gpu/start", body.model_dump())
 
     @app.post("/v1/pair", status_code=204)
-    def pair(authorization: str = Header(""), x_enrollment: str = Header("")):
-        check(authorization, x_enrollment)
+    def pair(
+        authorization: str = Header(""), x_enrollment: str = Header(""), x_bss_device: str = Header("")
+    ):
+        check(authorization, x_bss_device, x_enrollment)
         return Response(status_code=204)
 
     @app.post("/v1/jobs")
-    def submit(video: Video, authorization: str = Header("")):
-        check(authorization)
+    def submit(video: Video, authorization: str = Header(""), x_bss_device: str = Header("")):
+        check(authorization, x_bss_device)
         return forward("/v1/jobs", video.model_dump())
 
     @app.get("/v1/jobs/{job}")
-    def get_job(job: str, authorization: str = Header("")):
-        check(authorization)
+    def get_job(job: str, authorization: str = Header(""), x_bss_device: str = Header("")):
+        check(authorization, x_bss_device)
         if not re.fullmatch("[0-9a-f]{32}", job):
             raise HTTPException(404)
         return forward("/v1/jobs/" + job)
@@ -102,4 +118,9 @@ def create_app():
         timeout=40,
         headers={"Authorization": "Bearer " + os.environ["CLIENT_TOKEN"]},
     )
-    return create_mobile(client, Path(os.environ["STATE_DIRECTORY"]) / "device", os.environ["ENROLL_HASH"])
+    return create_mobile(
+        client,
+        Path(os.environ["STATE_DIRECTORY"]) / "device",
+        os.environ["ENROLL_HASH"],
+        os.environ.get("TV_ENROLL_HASH", ""),
+    )

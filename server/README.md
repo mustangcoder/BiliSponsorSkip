@@ -53,6 +53,7 @@ python -m sponsor.worker
 
 - 使用 BSS_PRIVATE_BUILD=1 构建个人版，Gradle 从已忽略的 server/.cluster/ 读取 mobile.url、ca.crt 和 enroll.token。私有 CA 仅用于该地址，保留系统主机名校验。构建产物含配对码，不得公开发布。未设置此变量的通用包保留手动地址和令牌设置。
 - 单人入口使用 sponsor.mobile:create_app 工厂，独立 HTTPS 端口，单进程。手机使用 POST /v1/pair、POST /v1/jobs 和 GET /v1/jobs/{job}。GPU 使用单独的 POST /v1/gpu/start，只能用本批次凭据领取匿名任务清单。ENROLL_HASH 为一次性配对码的 SHA-256 摘要。配对时客户端持久化随机设备令牌，服务端仅在 STATE_DIRECTORY/device 存摘要。使用独立的 mobile.crt、MOBILE_CERT_KEY、ca.crt 和 CLIENT_TOKEN 通过双向 TLS 转发至本机 18765 端口。维护时仅在确认换机需求后重置绑定，泄露时同步更新配对码及个人安装包。
+- 可选电视入口与手机共用端口和任务库。默认未启用。个人电视版使用独立的 `tv-enroll.token`，服务端环境变量 `TV_ENROLL_HASH` 为该令牌文本去除首尾空白后的 SHA-256 小写十六进制摘要，不能复用手机配对码。电视在配对、创建和查询任务时发送 `X-BSS-Device: tv`，绑定摘要单独存放在 `STATE_DIRECTORY/device-tv`。未配置时拒绝电视请求。停用该变量不会修改原有手机绑定。
 - 协调器启用 COMMUNITY_FIRST=1 时，按需请求先复用已完成或正在执行的任务。未命中的分 P 查询社区，匹配时标为 community 返回，查询失败返回 503，后续客户端会重试。客户端社区查询、提交及投票使用上游设置的社区服务器，默认 bsb.prts.cc。AI 服务地址和绑定凭证与社区服务器配置相互独立。
 
 ## 接入 Android 通用版
