@@ -41,8 +41,13 @@ internal fun detailAdBannerContainerResource(ancestorResources: List<String>): S
 internal const val AD_FRAME_RESOURCE = "ad_tint_frame"
 internal const val UNDER_PLAYER_CONTAINER_RESOURCE = "underplayer_container"
 
-internal fun isKnownDetailAdFrame(resourceName: String, hasDetailAction: Boolean): Boolean =
-    resourceName == AD_FRAME_RESOURCE && hasDetailAction
+internal const val AD_BUTTON_RESOURCE = "fake_ad_button"
+
+internal fun isKnownDetailAdFrame(
+    resourceName: String,
+    hasDetailAction: Boolean,
+    hasAdButton: Boolean = false,
+): Boolean = resourceName == AD_FRAME_RESOURCE && (hasDetailAction || hasAdButton)
 
 internal fun effectiveHideDetailAdBanner(moduleEnabled: Boolean, hideEnabled: Boolean): Boolean =
     moduleEnabled && hideEnabled

@@ -269,7 +269,7 @@ class SettingsActivity : AppCompatActivity() {
             true,
         )
         addToggle(body, SettingsContract.KEY_HIDE_DETAIL_AD_BANNER, "隐藏视频下方广告横幅",
-            "隐藏播放器下方带“广告”和“查看详情”标识的商业卡片", true)
+            "隐藏播放器下方的商业推广横幅，包括“查看详情”和“直达优惠”卡片", true)
         addToggle(body, SettingsContract.KEY_SKIP_COLD_START_SPLASH_AD, "跳过冷启动开屏广告",
             "打开 B 站时直接进入首页，不等待广告倒计时", true)
         addToggle(body, SettingsContract.KEY_SKIP_HOT_START_SPLASH_AD, "跳过切回应用广告",

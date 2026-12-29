@@ -230,7 +230,7 @@ private class EmbeddedSettingsDialog(
             body,
             SettingsContract.KEY_HIDE_DETAIL_AD_BANNER,
             "隐藏视频下方广告横幅",
-            "隐藏播放器下方带“广告”和“查看详情”标识的商业卡片",
+            "隐藏播放器下方的商业推广横幅，包括“查看详情”和“直达优惠”卡片",
             initial.hideDetailAdBanner,
         )
         addSwitch(

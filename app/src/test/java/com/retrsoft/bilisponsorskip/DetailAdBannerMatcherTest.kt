@@ -7,6 +7,23 @@ import org.junit.Test
 
 class DetailAdBannerMatcherTest {
     @Test
+    fun promoButtonInAdFrameDoesNotRequireSpecificAdCopy() {
+        assertTrue(isKnownDetailAdFrame("ad_tint_frame", hasDetailAction = false, hasAdButton = true))
+        assertEquals(
+            "underplayer_container",
+            detailAdBannerContainerResource(listOf("content_container", "underplayer_container", "", "ad_tint_frame")),
+        )
+    }
+
+    @Test
+    fun ignorePromoTextAndUnrelatedFramesOutsideTheAdSlot() {
+        assertFalse(isKnownDetailAdFrame("activity_card", hasDetailAction = false, hasAdButton = true))
+        assertFalse(isKnownDetailAdFrame("ad_tint_frame", hasDetailAction = false, hasAdButton = false))
+        assertFalse(isDetailAdBanner(DetailAdBannerSignals(setOf("直达优惠", "简介", "评论"), emptySet())))
+        assertEquals(null, detailAdBannerContainerResource(listOf("comments", "ad_tint_frame")))
+    }
+
+    @Test
     fun matchesCommercialBannerWithAdLabelAndDetailAction() {
         val signals = DetailAdBannerSignals(
             texts = setOf("广告", "上京东 点外卖享超级补贴", "查看详情"),

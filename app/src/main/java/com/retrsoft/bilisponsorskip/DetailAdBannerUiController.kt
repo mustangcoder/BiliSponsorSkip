@@ -93,10 +93,20 @@ internal class DetailAdBannerUiController(
     }
 
     private fun findBannerContainer(decor: ViewGroup, activity: Activity): ViewGroup? {
-        val knownFrame = findViewGroupByResource(decor, AD_FRAME_RESOURCE)
+        // 先限定在播放器下方，避免把推荐列表、简介或评论中的按钮当作横幅。
+        val slotId = activity.resources.getIdentifier(UNDER_PLAYER_CONTAINER_RESOURCE, "id", activity.packageName)
+        val slot = if (slotId != 0) decor.findViewById<View>(slotId) as? ViewGroup else null
+        val root = slot ?: decor
+        val knownFrame = findViewGroupByResource(root, AD_FRAME_RESOURCE)
         if (knownFrame != null) {
-            val result = scan(knownFrame)
-            if (isKnownDetailAdFrame(resourceName(knownFrame), result.hasDetailAction)) {
+            val buttonId = activity.resources.getIdentifier(AD_BUTTON_RESOURCE, "id", activity.packageName)
+            val hasAdButton = buttonId != 0 && knownFrame.findViewById<View>(buttonId) != null
+            if (isKnownDetailAdFrame(
+                    resourceName(knownFrame),
+                    hasDetailAction = !hasAdButton && scan(knownFrame).hasDetailAction,
+                    hasAdButton = hasAdButton,
+                )
+            ) {
                 val path = generateSequence(knownFrame as View?) { it.parent as? View }.toList().asReversed()
                 val targetResource = detailAdBannerContainerResource(path.map(::resourceName))
                 if (targetResource != null) {
@@ -104,8 +114,15 @@ internal class DetailAdBannerUiController(
                 }
             }
         }
-        val commonAncestor = scan(decor).candidate ?: return null
-        return collapsibleContainer(commonAncestor, decor, activity.dp(MAX_BANNER_HEIGHT_DP))
+        // 宿主复用同一容器展示非广告内容时，撤销本模块之前的隐藏。
+        val commonAncestor = scan(root).candidate
+        if (commonAncestor == null) {
+            if (slot != null && slot.childCount > 0) {
+                hiddenViews.remove(slot)?.let { slot.visibility = it.originalVisibility }
+            }
+            return null
+        }
+        return slot ?: collapsibleContainer(commonAncestor, decor, activity.dp(MAX_BANNER_HEIGHT_DP))
     }
 
     private fun scan(view: View): ScanResult {
