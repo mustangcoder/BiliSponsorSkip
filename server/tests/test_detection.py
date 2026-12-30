@@ -1,6 +1,7 @@
 import itertools
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Barrier, Event, Lock
 
 import httpx
@@ -199,3 +200,187 @@ def test_inferaft_shares_two_slots_across_playback_and_batch():
         assert all(f.result(timeout=5) == [] for f in futures)
     assert not overflow.is_set()
     assert sorted(calls) == ["Bearer test-key-0"] * 3 + ["Bearer test-key-1"] * 3
+
+
+@pytest.fixture
+def qiniu_clock(monkeypatch):
+    from sponsor import detection
+
+    monkeypatch.setattr(detection, "_qiniu_cooldown", detection.QiniuCooldown())
+    monkeypatch.setattr(detection.time, "time", lambda: detection.QINIU_FREE_END - 3600)
+    return detection
+
+
+def test_qiniu_is_optional_between_inferaft_and_official(qiniu_clock):
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.host)
+        if req.url.host == "inferaft.com":
+            return httpx.Response(503)
+        assert str(req.url) == "https://api.qnaigc.com/v1/chat/completions"
+        assert req.headers["authorization"] == "Bearer free"
+        payload = json.loads(req.content)
+        assert payload["model"] == "qiniu/conatus-free"
+        assert payload["response_format"] == {"type": "json_object"}
+        assert json.loads(payload["messages"][1]["content"])[0] == [0, lines[0].text]
+        return completion()
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as c:
+        assert detect(c, lines, "official", "custom", inferaft_key="primary", qiniu_key="free") == []
+    assert calls == ["inferaft.com", "api.qnaigc.com"]
+
+
+@pytest.mark.parametrize("code", [401, 403, 502, 307, 200])
+def test_qiniu_failure_uses_official_and_keeps_credentials_separate(qiniu_clock, code, caplog):
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.host)
+        if len(calls) == 1:
+            assert req.url.host == "api.qnaigc.com"
+            return httpx.Response(code, headers={"Location": "https://example.org"}, text="private-text")
+        assert req.headers["authorization"] == "Bearer official"
+        assert json.loads(req.content)["model"] == "custom"
+        return completion('{"ads":[{"first":1,"last":2}]}')
+
+    with httpx.Client(transport=httpx.MockTransport(reply), follow_redirects=True) as c:
+        result = detect(c, lines, "official", "custom", qiniu_key="free")
+    assert result[0]["startMs"] == 5000
+    assert calls == ["api.qnaigc.com", "api.deepseek.com"]
+    assert "private-text" not in caplog.text and "Bearer" not in caplog.text
+
+
+def test_qiniu_rate_limit_and_campaign_expiry(qiniu_clock, monkeypatch):
+    start = qiniu_clock.QINIU_FREE_END - 3600
+    now = start
+    monkeypatch.setattr(qiniu_clock.time, "time", lambda: now)
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.host)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "90"})
+        return completion()
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as c:
+        for now in [start, start + 75, start + 91, qiniu_clock.QINIU_FREE_END]:
+            assert detect(c, lines, "official", "test", qiniu_key="free") == []
+    assert calls == [
+        "api.qnaigc.com", "api.deepseek.com",  # 收到 429，本次回退
+        "api.deepseek.com",  # 仍在冷却
+        "api.qnaigc.com",  # 冷却结束
+        "api.deepseek.com",  # 免费活动结束
+    ]
+
+
+def test_qiniu_never_called_after_successful_inferaft(qiniu_clock):
+    def reply(req):
+        assert req.url.host == "inferaft.com"
+        return completion()
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as c:
+        assert detect(c, lines, "official", "custom", inferaft_key="primary", qiniu_key="free") == []
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "host"),
+    [
+        ("2027-01-01T00:00:00+08:00", "api.qnaigc.com"),
+        ("2027-01-31T23:59:59+08:00", "api.qnaigc.com"),
+        ("2027-02-01T00:00:00+08:00", "api.deepseek.com"),
+    ],
+)
+def test_qiniu_free_period_beijing_time(qiniu_clock, monkeypatch, timestamp, host):
+    now = datetime.fromisoformat(timestamp).timestamp()
+    monkeypatch.setattr(qiniu_clock.time, "time", lambda: now)
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.host)
+        return completion()
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        assert detect(client, lines, "official", "test", qiniu_key="free") == []
+    assert calls == [host]
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "message", "delay"),
+    [
+        (429, "rate_limit_rpm_exceeded", "", 60),
+        (429, "free_campaign_global_limit", "", 900),
+        (429, "unknown", "Too many requests", 60),
+        (429, "rate_limit_tpd_exceeded", "", 1800),
+        (403, "free_campaign_daily_quota_exhausted", "", 1800),
+        (402, "", "今日免费额度已用完，请明日再试", 1800),
+        (429, "", "Daily free token quota exceeded", 1800),
+        (429, "", "You have reached your daily token limit", 1800),
+        (200, "free_campaign_global_limit", "", 900),
+        (403, "invalid_key", "", 0),
+        (402, "quota_exceeded", "Insufficient balance", 0),
+        (503, "", "unavailable", 0),
+    ],
+)
+def test_qiniu_fallback_cooldown_and_restart(tmp_path, monkeypatch, qiniu_clock, status, code, message, delay):
+    start = datetime.fromisoformat("2026-12-31T23:30:00+08:00").timestamp()
+    now = start
+    monkeypatch.setattr(qiniu_clock.time, "time", lambda: now)
+    path = tmp_path / "jobs.qiniu.cooldown"
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.host)
+        if req.url.host == "inferaft.com":
+            return httpx.Response(503)
+        if len(calls) == 2:
+            return httpx.Response(status, json={"error": {"code": code, "message": message}})
+        return completion()
+
+    def run(client):
+        cooldown = qiniu_clock.QiniuCooldown(path)
+        assert detect(client, lines, "official", "test", "完整分 P", "primary", "free", cooldown) == []
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        run(client)
+        assert calls == ["inferaft.com", "api.qnaigc.com", "api.deepseek.com"]
+        if delay:
+            assert path.read_text() == str(int(start + delay))
+            now = start + delay - 1
+            run(client)
+            assert calls[3:] == ["inferaft.com", "api.deepseek.com"]
+        now = start + delay
+        run(client)
+        assert calls[-2:] == ["inferaft.com", "api.qnaigc.com"]
+
+
+def test_qiniu_shared_cooldown_only_extends(tmp_path, qiniu_clock):
+    path = tmp_path / "jobs.qiniu.cooldown"
+    cooldown = qiniu_clock.QiniuCooldown(path)
+    now = qiniu_clock.time.time()
+    both = Barrier(2)
+
+    def observe(code):
+        both.wait(timeout=3)
+        cooldown.observe(httpx.Response(429, json={"error": {"code": code}}, headers={"Retry-After": "2"}))
+
+    with ThreadPoolExecutor(2) as workers:
+        list(workers.map(observe, ["free_campaign_global_limit", "rate_limit_rpm_exceeded"]))
+    assert cooldown.until == now + 900
+    cooldown.observe(httpx.Response(429, text="other"))
+    assert qiniu_clock.QiniuCooldown(path).until == now + 900
+
+
+def test_qiniu_retry_after_http_date_and_logs(qiniu_clock, caplog):
+    from email.utils import formatdate
+
+    now = qiniu_clock.time.time()
+    response = httpx.Response(
+        429,
+        json={"error": {"code": "free_campaign_global_limit", "message": "private-body"}},
+        headers={"Retry-After": formatdate(now + 1200, usegmt=True)},
+    )
+    cooldown = qiniu_clock.QiniuCooldown()
+    cooldown.observe(response)
+    assert cooldown.until == now + 1200
+    assert "活动全局限制" in caplog.text and "private-body" not in caplog.text

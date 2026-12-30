@@ -13,3 +13,5 @@ model/
 .cluster/
 
 *.session
+*.qiniu.cooldown
+*.qiniu.tmp

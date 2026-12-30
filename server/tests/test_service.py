@@ -181,10 +181,11 @@ def test_transcribe_only_keeps_text_private_without_llm(tmp_path, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("ASR_ONLY", "1")
     monkeypatch.setenv("INFERAFT_API_KEY", "unused")
+    monkeypatch.setenv("QINIU_API_KEY", "unused")
     monkeypatch.setattr(service, "detect", lambda *args: pytest.fail("只转录时禁止调用模型"))
     app = create_app(schedule=False)
     with TestClient(app) as http:
-        assert not app.state.inferaft_key
+        assert not app.state.inferaft_key and not app.state.qiniu_key
         q = app.state.queue
         job = q.submit(body["videoId"], body["cid"], 120)["jobId"]
         path = "/v1/jobs/" + job
@@ -265,3 +266,55 @@ def test_playback_does_not_retry_missing_media(api, path):
     second = api.post("/v1/jobs", json=body, headers=client)
     assert second.status_code == 422 and second.json()["detail"] == "video_unavailable"
     assert calls == ["/x/player/pagelist"] + (["/x/player/playurl"] if path == "playurl" else [])
+
+
+def test_qiniu_key_must_be_independent(monkeypatch):
+    monkeypatch.setenv("CLIENT_TOKEN", "c" * 32)
+    monkeypatch.setenv("WORKER_TOKEN", "w" * 32)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test")
+    monkeypatch.setenv("INFERAFT_API_KEY", "primary")
+    monkeypatch.setenv("QINIU_API_KEY", "primary")
+    with pytest.raises(ValueError, match="七牛云"):
+        create_app(schedule=False)
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_qiniu_after_primary_outage_uses_same_cache(tmp_path, monkeypatch, batch):
+    from sponsor import api as service
+    from sponsor import detection
+
+    monkeypatch.setenv("CLIENT_TOKEN", "c" * 32)
+    monkeypatch.setenv("WORKER_TOKEN", "w" * 32)
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "jobs"))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "official")
+    monkeypatch.setenv("INFERAFT_API_KEY", "primary")
+    monkeypatch.setenv("QINIU_API_KEY", "free")
+    monkeypatch.setattr(detection, "QINIU_FREE_END", float("inf"))
+    monkeypatch.setattr(detection, "_qiniu_cooldown", detection.QiniuCooldown())
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.host)
+        if req.url.host == "inferaft.com":
+            return httpx.Response(503)
+        assert req.url.host == "api.qnaigc.com"
+        assert req.headers["authorization"] == "Bearer free"
+        assert body["videoId"].encode() not in req.content
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ads":[]}'}}]})
+
+    app = create_app(schedule=False)
+    app.state.http.close()
+    app.state.http = httpx.Client(transport=httpx.MockTransport(reply))
+    with TestClient(app) as c:
+        q = app.state.queue
+        job = q.submit(body["videoId"], body["cid"], 30, gpu=batch)["jobId"]
+        with q.db(True) as db:
+            db.execute("UPDATE jobs SET status=? WHERE id=?", ("gpu_analyze" if batch else "transcribing", job))
+            db.execute(
+                "INSERT INTO chunks(job,start,end,lines) VALUES(?,0,30000,?)",
+                (job, json.dumps([[0, 30000, "这是一次普通旅行。"]])),
+            )
+        service.tick(app.state)
+        assert q.get(job)["status"] == "ready"
+        assert c.post("/v1/jobs", json=body, headers=client).json()["jobId"] == job
+        assert calls == ["inferaft.com", "api.qnaigc.com"]

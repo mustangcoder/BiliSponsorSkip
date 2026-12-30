@@ -2,8 +2,13 @@
 
 import json
 import logging
+import math
+import re
 import time
-from threading import BoundedSemaphore
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from threading import BoundedSemaphore, Lock
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -13,6 +18,96 @@ log = logging.getLogger("uvicorn.error")
 # 单协调进程使用一个免费工作区，所有密钥、实时和批量请求共用两个名额。
 ANALYSIS_CONCURRENCY = 2
 _INFERAFT_SLOTS = BoundedSemaphore(ANALYSIS_CONCURRENCY)
+
+# 按七牛云活动 FAQ，本期免费活动到北京时间 2027-01-31 23:59 结束，不改投七牛付费模型。
+BEIJING = timezone(timedelta(hours=8))
+QINIU_FREE_END = datetime(2027, 2, 1, tzinfo=BEIJING).timestamp()
+
+
+def _retry_after(value, now):
+    # Retry-After 既可能是秒数，也可能是 HTTP 日期。
+    if value.isdecimal() and len(value) <= 9:
+        return now + int(value)
+    try:
+        return parsedate_to_datetime(value).timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+
+
+def _qiniu_limit(response, now):
+    try:
+        error = response.json()["error"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        error = {}
+    if not isinstance(error, dict):
+        error = {"message": error} if isinstance(error, str) else {}
+    code = str(error.get("code", "")).lower()
+    message = str(error.get("message", ""))[:512].lower()
+    if code == "free_campaign_global_limit":
+        reason, until = "活动全局限制", now + 900
+    elif code == "rate_limit_rpm_exceeded":
+        reason, until = "每分钟请求上限", now + 60
+    elif (
+        code in ("rate_limit_tpd_exceeded", "rate_limit_rpd_exceeded", "free_campaign_daily_limit")
+        or re.search(r"(?:daily|per_day)_(?:free_|token_)?(?:quota|limit)_(?:exceeded|exhausted)", code)
+        or re.search(r"(?:每日|今日|当日|每天).{0,20}(?:额度|配额|上限).{0,8}(?:用尽|耗尽|不足|已满|用完|超限|已达)", message)
+        or re.search(r"(?:已达|超过).{0,8}(?:每日|今日|当日).{0,20}(?:额度|配额|上限)", message)
+        or re.search(r"daily .{0,32}(?:quota|limit).{0,16}(?:exceed|exhaust|reached|used up|insufficient)", message)
+        or re.search(r"(?:exceeded|exhausted|reached).{0,20}daily .{0,32}(?:quota|limit)", message)
+    ):
+        next_day = datetime.fromtimestamp(now, BEIJING).date() + timedelta(days=1)
+        reason, until = "日额度耗尽", datetime.combine(next_day, datetime.min.time(), BEIJING).timestamp()
+    elif response.status_code == 429:
+        reason, until = "其他限流", now + 60
+    else:
+        return None
+    retry = _retry_after(response.headers.get("Retry-After", "").strip(), now)
+    return reason, min(QINIU_FREE_END, max(until, retry))
+
+
+class QiniuCooldown:
+    """单协调器的两个线程共享截止时间。只保存时间戳，重启后继续冷却。"""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self.lock = Lock()
+        self.until = 0.0
+        if path is not None:
+            try:
+                self.until = min(float(int(path.read_text())), QINIU_FREE_END)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, OverflowError) as exc:
+                log.warning("读取七牛云冷却时间失败 type=%s", type(exc).__name__)
+
+    def available(self):
+        with self.lock:
+            return self.until <= time.time() < QINIU_FREE_END
+
+    def observe(self, response):
+        now = time.time()
+        limit = _qiniu_limit(response, now)
+        if limit is None:
+            return
+        reason, until = limit
+        with self.lock:
+            # 后到的短限流不能覆盖此前的长冷却。
+            self.until = max(self.until, until)
+            if self.path is not None:
+                tmp = self.path.with_suffix(".tmp")
+                try:
+                    tmp.write_text(str(math.ceil(self.until)))
+                    tmp.replace(self.path)
+                except OSError as exc:
+                    log.warning("七牛云冷却时间仅在内存生效 type=%s", type(exc).__name__)
+            log.warning(
+                "七牛云冷却 reason=%s http=%d seconds=%d until=%s",
+                reason, response.status_code, math.ceil(self.until - now),
+                datetime.fromtimestamp(self.until, BEIJING).isoformat(timespec="seconds"),
+            )
+
+
+_qiniu_cooldown = QiniuCooldown()
 
 
 class Utterance(BaseModel):
@@ -82,6 +177,8 @@ def detect(
     model: str,
     scope: str = "完整分 P",
     inferaft_key: str = "",
+    qiniu_key: str = "",
+    qiniu_cooldown: QiniuCooldown | None = None,
 ) -> list[dict]:
     if not lines:
         return []
@@ -111,9 +208,15 @@ def detect(
         except (httpx.HTTPError, ValueError) as exc:
             # 只记录分类，不把响应原文、转录或密钥写入日志。
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-            log.warning("Inferaft 分析失败，切换至 DeepSeek 官方接口 type=%s http=%s", type(exc).__name__, status)
+            log.warning("Inferaft 分析失败，尝试下一接口 type=%s http=%s", type(exc).__name__, status)
         else:
             log.info("Inferaft 分析完成 segments=%d", len(result))
+            return result
+
+    cooldown = qiniu_cooldown or _qiniu_cooldown
+    if qiniu_key and cooldown.available():
+        result = _try_qiniu(client, lines, qiniu_key, payload, cooldown)
+        if result is not None:
             return result
 
     payload.update(model=model, thinking={"type": "disabled"})
@@ -139,7 +242,26 @@ def detect(
     return result
 
 
-def _completion(client, url, key, payload, timeout):
+def _try_qiniu(client, lines, key, payload, cooldown):
+    try:
+        content = _completion(
+            client,
+            "https://api.qnaigc.com/v1/chat/completions",
+            key,
+            {**payload, "model": "qiniu/conatus-free"},
+            timeout=httpx.Timeout(20, connect=5),
+            cooldown=cooldown,
+        )
+        result = _segments(content, lines)
+    except (httpx.HTTPError, ValueError) as exc:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        log.warning("七牛云分析失败，切换至 DeepSeek 官方接口 type=%s http=%s", type(exc).__name__, status)
+        return None
+    log.info("七牛云免费模型分析完成 segments=%d", len(result))
+    return result
+
+
+def _completion(client, url, key, payload, timeout, *, cooldown=None):
     response = client.post(
         url,
         headers={"Authorization": f"Bearer {key}"},
@@ -147,12 +269,16 @@ def _completion(client, url, key, payload, timeout):
         timeout=timeout,
         follow_redirects=False,
     )
+    if cooldown and response.is_error:
+        cooldown.observe(response)
     response.raise_for_status()
     try:
         data = response.json()
     except RecursionError as exc:
         raise ValueError("模型响应嵌套过深") from exc
     if not isinstance(data, dict) or data.get("error"):
+        if cooldown and isinstance(data, dict):
+            cooldown.observe(response)
         raise ValueError("模型响应异常")
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

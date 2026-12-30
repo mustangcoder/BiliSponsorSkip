@@ -12,13 +12,14 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from itertools import chain
+from pathlib import Path
 from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import Field
 
-from .detection import ANALYSIS_CONCURRENCY, Utterance, detect
+from .detection import ANALYSIS_CONCURRENCY, QiniuCooldown, Utterance, detect
 from .gpu import run_gpu
 from .media import SourceError, VideoUnavailable, prepare, resolve
 from .queue import GpuStart, Queue, VideoMetadata
@@ -39,7 +40,16 @@ def analyze(state, job, lines, end, done):
     old = json.loads(job["segments"])
     window = [line for line in lines if line.end > watermark]
     scope = "完整分 P" if done and watermark <= 0 else "长视频局部，含回看上下文"
-    fresh = detect(state.http, window, state.key, state.model, scope, getattr(state, "inferaft_key", ""))
+    fresh = detect(
+        state.http,
+        window,
+        state.key,
+        state.model,
+        scope,
+        getattr(state, "inferaft_key", ""),
+        getattr(state, "qiniu_key", ""),
+        getattr(state, "qiniu_cooldown", None),
+    )
     for ad in fresh:
         if not done and ad["endMs"] >= end - 2000:
             continue
@@ -120,8 +130,12 @@ def create_app(*, schedule=True):
     asr_only = os.environ.get("ASR_ONLY") == "1"
     key = "" if asr_only else os.environ["DEEPSEEK_API_KEY"].strip()
     inferaft_key = "" if asr_only else os.environ.get("INFERAFT_API_KEY", "").strip()
-    if inferaft_key and (inferaft_key in (key, app_key, worker_key) or not re.fullmatch(r"[!-~]+", inferaft_key)):
-        raise ValueError("Inferaft 密钥格式无效或与其他凭证重复")
+    qiniu_key = "" if asr_only else os.environ.get("QINIU_API_KEY", "").strip()
+    credentials = {app_key, worker_key, key}
+    for name, token in (("Inferaft", inferaft_key), ("七牛云", qiniu_key)):
+        if token and (token in credentials or not re.fullmatch(r"[!-~]+", token)):
+            raise ValueError(f"{name} 密钥格式无效或与其他凭证重复")
+        credentials.add(token)
     if (
         (not asr_only and not key)
         or not all(
@@ -204,9 +218,11 @@ def create_app(*, schedule=True):
     state.asr_only = asr_only
     state.key = key
     state.inferaft_key = inferaft_key
+    state.qiniu_key = qiniu_key
     state.model = os.environ.get("DEEPSEEK_MODEL", "deepseek-flash")
     # 两种模式不共享缓存，防止只转录任务被误判为无广告。
     db_path = os.environ.get("DB_PATH", "jobs.sqlite3")
+    state.qiniu_cooldown = QiniuCooldown(Path(db_path + ".qiniu.cooldown")) if qiniu_key else None
     state.queue = Queue(db_path + ".asr.sqlite3" if asr_only else db_path)
 
     def auth(token):

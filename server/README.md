@@ -1,6 +1,6 @@
 # 自建 AI 广告识别服务
 
-用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后会调用 DeepSeek 官方接口或优先使用已配置的 Inferaft。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
+用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后可按配置依次调用 Inferaft、七牛云免费模型和 DeepSeek 官方接口。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
 
 ## 安装
 
@@ -22,13 +22,17 @@ python -c 'import secrets;print(secrets.token_urlsafe(32));print(secrets.token_u
 
 将两行随机值分别填入本机 .env 的 CLIENT_TOKEN 和 WORKER_TOKEN。如果只转录，设置 ASR_ONLY=1 并保留密钥为空。使用广告识别时填入 DEEPSEEK_API_KEY。不要提交、截图或把整个文件分发给节点。默认模型为 deepseek-flash，可通过 DEEPSEEK_MODEL 切换。真实模型请求可能计费，按 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 核对。模型只接收提示词、编号及语句，不接收音频、BV 号、CID 或客户端令牌。
 
-如需优先使用 [Inferaft](https://inferaft.com/docs)，在协调器的 .env 填入独立的 `INFERAFT_API_KEY` 并重启协调器。留空时只使用 DeepSeek 官方接口。请核对 Inferaft 工作区的免费资格、额度和付费设置。程序无法根据 HTTP 成功响应判断是否扣费。
+如需优先使用 [Inferaft](https://inferaft.com/docs)，在协调器的 .env 填入独立的 `INFERAFT_API_KEY` 并重启协调器。留空时跳过这一项。请核对 Inferaft 工作区的免费资格、额度和付费设置。程序无法根据 HTTP 成功响应判断是否扣费。
 
 [Inferaft 免费工作区](https://inferaft.com/docs)的所有密钥合计最多同时处理 2 个请求。协调器用两个线程分析不同分 P，实时播放和批量分析共享这两个名额。每个线程在空闲时领取一项任务，直到结果写入或失败后才释放该分 P。同一分 P 的滚动窗口按顺序执行。调用入口另有并发上限，本地等待不会触发官方接口回退。其他进程或应用占用的额度无法由此进程统计。
 
 音频准备独立运行。每次选择已具备分析条件的任务时，先处理当前播放的分 P，然后是就绪的实时转录、被播放请求复用的 GPU 任务和普通批量任务。没有可分析的播放内容时，两个名额都可处理批量任务。若两路已占满，新的实时任务优先使用下一个空位，已发出的请求继续完成。仅转录模式保持单线程调度。
 
-实时播放和批量分析共用同一策略。每次需要分析新转录时先请求一次 Inferaft 的 `deepseek-v4.1-flash`，连接超时 5 秒，读取超时 20 秒。网络异常、HTTP 报错、响应截断、JSON 或区间校验失败时，将相同短句发给 DeepSeek 官方接口，沿用原有模型和重试策略。有效的无广告结果直接采用。两边均失败时按分析失败处理，下次分析仍优先使用 Inferaft。已有缓存不重跑。
+如需使用 [七牛云 Conatus Free](https://www.qiniu.com/ai/free-models/conatus-2026)，在协调器 .env 的 `QINIU_API_KEY` 填入独立的模型 API Key。仅使用 [官方接口](https://www.qiniu.com/ai/model/qiniu/conatus-free) 的 `qiniu/conatus-free` 模型。按活动页常见问题的日期，未配置密钥或北京时间 2027 年 2 月 1 日 00:00 起跳过该接口。实际可用性以接口返回为准。
+
+七牛云冷却仅作用于该备用接口，不阻塞任务。每分钟请求数超限和未分类的 HTTP 429 冷却 60 秒，活动全局限流冷却 15 分钟，明确的日额度耗尽等到下一个北京时间零点。若 Retry-After 指定更晚的时间，尊重该时间。并发响应保留较晚的截止时间。实时和批量共用此状态，重启后从 `DB_PATH` 后追加 `.qiniu.cooldown` 的文件中恢复。文件仅含到期时间戳。
+
+实时播放和批量分析共用同一策略。每个窗口先试 Inferaft，再试七牛云，均为单次请求，连接超时 5 秒，读取超时 20 秒。网络错误、限流、无效 JSON、响应截断或区间校验失败时再试下一家。有效的无广告结论直接采用。免费接口均不可用时，服务会将相同短句发给可能收费的 DeepSeek 官方接口，保留原有重试策略。三方凭证互相独立，不跟随重定向。已有缓存不重跑。修改配置后需重启协调器。
 
 ```bash
 set -a
@@ -117,7 +121,7 @@ ruff check sponsor tests kaggle
 
 ## 仅转录模式
 
-协调器设置 `ASR_ONLY=1` 后，不加载 Inferaft 和 DeepSeek 密钥，也不调用模型。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
+协调器设置 `ASR_ONLY=1` 后，不加载 Inferaft、七牛云和 DeepSeek 密钥，也不调用模型。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
 
 沿用 POST /v1/jobs 提交视频，GET /v1/jobs/{jobId} 查询进度。仅转录模式完成后返回 `transcribed`，用相同客户端令牌 GET /v1/jobs/{jobId}/transcript 取回 `lines`。每项的 start 和 end 为对应分 P 起点算起的毫秒数，text 为识别文字。未完成时返回 409，转录完成一小时后不可读并在下次定时清理时删除。节点令牌不能读取转录结果。此模式不向 Android 提供广告判定。
 
