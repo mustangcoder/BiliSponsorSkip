@@ -256,7 +256,7 @@ def create_app(*, schedule=True):
             "job": None, "outcome": "error", "code": 500,
         }
         try:
-            result, created = resolve_job(req)
+            result, created = resolve_job(req, event)
             event.update(code=200, cid=result["cid"])
             if result.get("source") == "community":
                 event["outcome"] = "community"
@@ -271,6 +271,11 @@ def create_app(*, schedule=True):
             return result
         except HTTPException as exc:
             event["code"] = exc.status_code
+            if exc.detail in (
+                "video_unavailable", "bilibili_error", "page_not_found", "page_required",
+                "unsupported_duration", "resolve_failed", "queue_full",
+            ):
+                event["reason"] = exc.detail
             raise
         finally:
             try:
@@ -278,7 +283,7 @@ def create_app(*, schedule=True):
             except sqlite3.Error:
                 log.exception("记录实时请求统计失败")
 
-    def resolve_job(req: RequestVideo):
+    def resolve_job(req: RequestVideo, event=None):
         if req.cid and req.page is None:
             cached = state.queue.cached(req.videoId, req.cid, playback=not asr_only)
             if cached:
@@ -287,18 +292,30 @@ def create_app(*, schedule=True):
             raise HTTPException(422, "video_unavailable")
         try:
             cid, duration = resolve(state.http, req.videoId, req.cid, req.page)
+            if event is not None:
+                event["cid"] = cid
             if not req.cid and state.queue.unavailable(req.videoId, cid):
                 raise HTTPException(422, "video_unavailable")
             if check_community and req.videoId.startswith("BV"):
                 cached = state.queue.cached(req.videoId, cid, playback=not asr_only)
                 if cached:
                     return cached, False
-                hits = community(state.http, req.videoId).get(cid, [])
+                attempts = []
+                try:
+                    hits = community(state.http, req.videoId, {cid: duration}, attempts).get(cid, [])
+                except ScanError:
+                    # 仅实时播放允许降级，仍走原有事务入队和跨来源去重。
+                    hits = []
+                    event["community"] = "fallback"
+                    log.warning("实时社区查询失败，转 AI 处理 attempts=%d", len(attempts))
+                else:
+                    if attempts:
+                        event["community"] = "recovered"
+                if attempts:
+                    event["community_detail"] = " / ".join(attempts)
                 if hits:
                     segments = []
                     for hit in sorted(hits, key=lambda x: x["startMs"]):
-                        if not 0 <= hit["startMs"] < hit["endMs"] <= duration * 1000 + 2000:
-                            raise ScanError("社区时间无效")
                         if segments and hit["startMs"] < segments[-1]["endMs"]:
                             segments[-1]["endMs"] = max(segments[-1]["endMs"], hit["endMs"])
                         else:
@@ -316,8 +333,6 @@ def create_app(*, schedule=True):
                         "error": None,
                     }, False
             return state.queue.submit_with_creation(req.videoId, cid, duration, playback=not asr_only)
-        except ScanError as exc:
-            raise HTTPException(503, "community_unavailable") from exc
         except SourceError as exc:
             if isinstance(exc, VideoUnavailable):
                 with state.queue.db(True) as db:

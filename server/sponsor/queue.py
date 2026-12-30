@@ -117,6 +117,10 @@ class Queue:
 
             # 同一份迁移同时覆盖新库和旧库，已有任务不能从日志还原创建入口。
             db.execute("BEGIN IMMEDIATE")
+            fields = {r["name"] for r in db.execute("PRAGMA table_info(playback_requests)")}
+            for name in ("reason", "community", "community_detail"):
+                if name not in fields:
+                    db.execute(f"ALTER TABLE playback_requests ADD COLUMN {name} TEXT")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
             if "origin" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
@@ -179,9 +183,12 @@ class Queue:
                 if info and (info.title or info.author or info.mid):
                     save_info(db, [(event["video"], info.title, info.author, info.mid, None)])
                 db.execute(
-                    """INSERT INTO playback_requests(at,device,video,cid,page,job,outcome,code)
-                       VALUES(:at,:device,:video,:cid,:page,:job,:outcome,:code)""",
-                    {"at": at, **event},
+                    """INSERT INTO playback_requests(
+                           at,device,video,cid,page,job,outcome,code,reason,community,community_detail
+                       ) VALUES(
+                           :at,:device,:video,:cid,:page,:job,:outcome,:code,:reason,:community,:community_detail
+                       )""",
+                    {"at": at, "reason": None, "community": None, "community_detail": None, **event},
                 )
 
     @contextmanager

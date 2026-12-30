@@ -141,9 +141,10 @@ def scan_history(db, start, end):
         run.update(json.loads(run.pop("stats")))
         run["items"] = []
         runs[run["id"]] = run
+    deferred = {}
     for row in db.execute(
         """
-        SELECT i.run,i.video,i.cid,i.decision,i.reason,i.retry,
+        SELECT r.uid,i.run,i.video,i.cid,i.decision,i.reason,i.retry,
                v.title,v.author,v.mid,v.published,v.unavailable
         FROM watch_runs r JOIN watch_items i ON i.run=r.id
         LEFT JOIN video_info v ON v.video=i.video
@@ -152,7 +153,14 @@ def scan_history(db, start, end):
         (start, end),
     ):
         item = dict(row)
-        runs[item.pop("run")]["items"].append(item)
+        run = runs[item.pop("run")]
+        key = (item.pop("uid"), item["video"], item["cid"])
+        if item["decision"] == "deferred":
+            deferred.setdefault(key, []).append(item)
+        elif item["retry"] and item["decision"] != "pending":
+            for old in deferred.pop(key, []):
+                old.update(retryAt=run["at"], retryDecision=item["decision"])
+        run["items"].append(item)
     return list(runs.values())
 
 
@@ -211,6 +219,29 @@ def progress(db_uri=DB):
         return {"taskAt": at, "jobs": jobs}
 
 
+def link_retries(requests):
+    # 按请求时间倒序关联，同一设备类型、同一 BV/CID 的五分钟窗口内才视为重试。
+    # 保留每次请求自己的 HTTP 结果，不改变请求数、任务来源或命中率。
+    accepted, failed = {}, {}
+    for row in requests:
+        job = row.pop("job")
+        row["ref"] = hashlib.sha256(job.encode()).hexdigest()[:12] if job else None
+        if row["code"] == 503 and not row.get("reason"):
+            row["reason"] = "community_unavailable"
+        if not row["cid"] or row["device"] not in ("phone", "tv"):
+            continue
+        key = (row["device"], row["video"], row["cid"])
+        if row["outcome"] in ("error", "failed"):
+            later = accepted.get(key)
+            if not later or later["at"] - row["at"] > 300:
+                later = failed.get(key)
+            if later and later["at"] - row["at"] <= 300:
+                row["retry"] = {k: later[k] for k in ("at", "outcome", "status", "ref", "code")}
+            failed[key] = row
+        else:
+            accepted[key] = row
+
+
 def snapshot(archive=None):
     now = int(time.time())
     try:
@@ -248,7 +279,8 @@ def snapshot(archive=None):
     requests = [
         dict(row)
         for row in db.execute(
-            """SELECT r.at,r.device,r.video,r.cid,r.page,r.outcome,r.code,r.job,
+            """SELECT r.at,r.device,r.video,r.cid,r.page,r.outcome,r.code,r.job,r.reason,
+                      r.community,r.community_detail AS communityDetail,
                       COALESCE(j.status, CASE WHEN f.job IS NOT NULL THEN 'failed' END) AS status,
                       COALESCE(j.origin,f.origin) AS origin, c.device AS creator,
                       COALESCE(j.error,f.error) AS error, v.title,v.author,v.mid,v.published,v.unavailable
@@ -261,9 +293,7 @@ def snapshot(archive=None):
             (now - 8 * 86400,),
         )
     ]
-    for request in requests:
-        jid = request.pop("job")
-        request["ref"] = hashlib.sha256(jid.encode()).hexdigest()[:12] if jid else None
+    link_retries(requests)
     cutoff = (now + 28800) // 86400 * 86400 - 28800 - 8 * 86400
     scans = scan_history(db, cutoff, now + 1)
     if archive is not None:

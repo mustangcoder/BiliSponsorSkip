@@ -33,6 +33,8 @@ MIRRORS = (
     "bsb.cerha.cc.cd",
     "120-25-171-215.sslip.io",
 )
+# 从社区清单中选取经实测可直接查询的备用节点。重定向和直连共用白名单。
+BACKUPS = ("mirror.yqu.moe", "bsb.wufeng.site", "bsb.0doo.dev")
 VIDEO = re.compile(r"BV[A-Za-z0-9]{10}")
 
 
@@ -116,56 +118,98 @@ def discover(client, uid, session, since, until):
     return len(following), found
 
 
-def community(client, video):
-    path = "/api/skipSegments/" + hashlib.sha256(video.encode()).hexdigest()[:4]
-    for server in PRIMARY:
-        try:
-            url = "https://" + server + path
-            headers = {"Accept": "application/json", "Origin": "BiliSponsorSkip", "X-Ext-Version": "0.13.0"}
-            resp = client.get(url, headers=headers, follow_redirects=False, timeout=10)
-            if resp.has_redirect_location:
-                target = urlsplit(resp.headers["location"])
-                if target.netloc not in PRIMARY + MIRRORS or target.scheme != "https" or target.path != path:
-                    continue
-                resp = client.get(
-                    "https://" + target.netloc + path, headers=headers, follow_redirects=False, timeout=10
-                )
-            if resp.status_code == 404 and resp.text.strip().lower() in ("", "not found", "[]"):
-                return {}
-            resp.raise_for_status()
-            data = resp.json()
-            if not isinstance(data, list):
+def _parse_community(resp, video, durations):
+    if resp.status_code == 404 and resp.text.strip().lower() in ("", "not found", "[]"):
+        return {}
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        raise TypeError("响应格式无效")
+    marked = {}
+    for row in data:
+        if row["videoID"] != video:
+            continue
+        if not isinstance(row["segments"], list):
+            raise TypeError("片段列表无效")
+        for segment in row["segments"]:
+            if segment.get("actionType", "skip") != "skip" or segment["category"] != "sponsor":
                 continue
-            marked = {}
-            for row in data:
-                if row["videoID"] != video:
-                    continue
-                for segment in row["segments"]:
-                    if segment.get("actionType", "skip") != "skip" or segment["category"] != "sponsor":
-                        continue
-                    start, end = segment["segment"]
-                    cid = str(segment["cid"])
-                    if (
-                        not cid.isdecimal()
-                        or int(cid) <= 0
-                        or not 0 <= float(start) < float(end) < float("inf")
-                    ):
-                        raise ValueError("社区片段无效")
-                    marked.setdefault(cid, []).append(
-                        {
-                            "startMs": round(float(start) * 1000),
-                            "endMs": round(float(end) * 1000),
-                            "category": "sponsor",
-                        }
-                    )
+            interval = segment["segment"]
+            if not isinstance(interval, list) or len(interval) != 2 or any(isinstance(t, bool) for t in interval):
+                raise ValueError("社区时间格式无效")
+            start, end = map(float, interval)
+            if not 0 <= start < end < float("inf"):
+                raise ValueError("社区时间无效")
+            cid = str(segment["cid"])
+            start_ms, end_ms = round(start * 1000), round(end * 1000)
+            if not cid.isdecimal() or int(cid) <= 0 or not 0 <= start_ms < end_ms:
+                raise ValueError("社区片段无效")
+            if cid in durations and end_ms > durations[cid] * 1000 + 2000:
+                raise ValueError("社区时间越界")
+            marked.setdefault(cid, []).append({"startMs": start_ms, "endMs": end_ms, "category": "sponsor"})
+    return marked
+
+
+def community(client, video, durations=None, attempts=None):
+    """只发送哈希前缀。有效空列表代表没有标记，线路均不可用则由调用方决定是否继续。"""
+    path = "/api/skipSegments/" + hashlib.sha256(video.encode()).hexdigest()[:4]
+    headers = {"Accept": "application/json", "Origin": "BiliSponsorSkip", "X-Ext-Version": "0.13.0"}
+    deadline = time.monotonic() + 8
+    tried = set()
+    for host in PRIMARY + BACKUPS:
+        if host in tried:
+            continue
+        server = host
+        try:
+            for hop in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                tried.add(server)
+                resp = client.get(
+                    "https://" + server + path, headers=headers, follow_redirects=False, timeout=min(2, remaining)
+                )
+                if not resp.has_redirect_location:
+                    break
+                target = urlsplit(resp.headers["location"])
+                if hop or target.netloc in tried:
+                    raise ScanError("重复跳转")
+                if target.netloc not in PRIMARY + MIRRORS:
+                    raise ScanError("跳转域名未获信任")
+                if target.scheme != "https" or target.path != path or target.query or target.fragment:
+                    raise ScanError("跳转地址不符合规则")
+                server = target.netloc
+            marked = _parse_community(resp, video, durations or {})
+        except ScanError as exc:
+            reason = str(exc)
+        except TimeoutError:
+            reason = "查询总时限已到"
+        except httpx.TimeoutException:
+            reason = "请求超时"
+        except httpx.HTTPStatusError as exc:
+            reason = f"HTTP {exc.response.status_code}"
+        except httpx.InvalidURL:
+            reason = "跳转地址无效"
+        except httpx.HTTPError:
+            reason = "网络异常"
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            reason = "响应格式或片段无效"
+        else:
+            if attempts:
+                attempts.append(f"{server} 查询成功")
             return marked
-        except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError) as exc:
-            log.warning("社区查询异常 host=%s type=%s", server, type(exc).__name__)
+        # 不记录外部重定向地址、响应正文或异常原文。
+        log.warning("社区查询异常 host=%s reason=%s", server, reason)
+        if attempts is not None:
+            attempts.append(f"{server} {reason}")
+        if time.monotonic() >= deadline:
+            break
     raise ScanError("社区状态未知")
 
 
 def _process(client, q, run, uid, video, retry):
     cid = ""
+    attempts = []
     try:
         if q.unavailable(video):
             with q.db(True) as db:
@@ -191,7 +235,8 @@ def _process(client, q, run, uid, video, retry):
                 decision = "unsupported"
             else:
                 if marked is None:
-                    marked = community(client, video)
+                    durations = {str(p["cid"]): int(p["duration"]) for p in parts}
+                    marked = community(client, video, durations, attempts)
                 decision = "community" if cid in marked else "queued"
             with q.db(True) as db:
                 if decision == "queued":
@@ -207,6 +252,8 @@ def _process(client, q, run, uid, video, retry):
             cid = ""
     except (ScanError, SourceError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         reason = type(exc).__name__
+        if attempts and isinstance(exc, ScanError) and marked is None:
+            reason = "社区查询失败 · " + " / ".join(attempts)
         with q.db(True) as db:
             db.execute("DELETE FROM watch_items WHERE run=? AND video=? AND decision='pending'", (run, video))
             if isinstance(exc, VideoUnavailable):

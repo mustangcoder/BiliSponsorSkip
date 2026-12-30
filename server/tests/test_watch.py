@@ -377,3 +377,39 @@ def test_whole_following_batch_uses_one_kaggle_submission(tmp_path, monkeypatch)
     with q.db() as db:
         assert len(json.loads(db.execute("select jobs from gpu_batch").fetchone()[0])) == 62
     assert q.next_job() is None and q.claim(NOW) is None
+
+
+def test_community_redirect_rules_and_batch_recovery(tmp_path):
+    from dashboard.collect import scan_history
+    from sponsor import watch
+
+    seen = []
+
+    def outage(req):
+        if req.url.host == "api.bilibili.com":
+            return fake(req)
+        seen.append(req.url.host)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": f"https://{watch.BACKUPS[0]}{req.url.path}"})
+        if len(seen) == 2:
+            return httpx.Response(302, headers={"Location": "https://outside.invalid/"})
+        if len(seen) == 3:
+            return httpx.Response(302, headers={"Location": f"https://{watch.BACKUPS[1]}{req.url.path}?key=secret"})
+        return httpx.Response(503)
+
+    q = Queue(tmp_path / "db")
+    with httpx.Client(transport=httpx.MockTransport(outage)) as c:
+        result = scan(c, q, UID, "test", NOW)
+        assert result["deferred"] == 1 and result["queued"] == 0
+    assert set(seen) == set(watch.PRIMARY + watch.BACKUPS) and len(seen) == len(set(seen))
+    with q.db() as db:
+        assert db.execute("SELECT count(*) FROM watch_pending").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+    with httpx.Client(transport=httpx.MockTransport(fake)) as c:
+        assert scan(c, q, UID, "test", NOW + 1800)["queued"] == 1
+    with q.db() as db:
+        first, second = scan_history(db, NOW - 1, NOW + 1801)
+        original = first["items"][0]
+        assert "HTTP 503" in original["reason"] and "secret" not in original["reason"]
+        assert original["retryAt"] == second["at"] and original["retryDecision"] == "community"
+        assert not db.execute("SELECT 1 FROM watch_pending").fetchone()

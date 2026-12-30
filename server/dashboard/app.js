@@ -82,16 +82,36 @@ function videoMeta(j){
  return '<span>'+name+'</span>'+esc(j.video)+(j.published?' · 发布 '+local(j.published):'');
 }
 const requestOutcomes={created:'新建任务',hit:'缓存命中',reused:'复用已有任务',community:'社区已标记',failed:'已有任务失败',error:'请求失败'};
+const requestReasons={
+ community_unavailable:'社区查询失败或标记无效',video_unavailable:'稿件不可见',page_not_found:'未找到分 P',
+ page_required:'需要指定分 P',unsupported_duration:'时长不支持',bilibili_error:'B 站接口异常',
+ resolve_failed:'视频信息解析失败',queue_full:'实时队列已满'
+};
+function retryLabel(retry){
+ if(!retry)return '';
+ const failed=['error','failed'].includes(retry.outcome)||retry.status==='failed';
+ const done=retry.status==='ready'||retry.outcome==='community'||retry.outcome==='hit';
+ const label=failed?'重试失败':done?'重试成功':'重试已受理';
+ const detail=retry.outcome==='error'?'HTTP '+retry.code:retry.outcome==='community'?'社区已标记':states[retry.status]||'';
+ return '<small class="'+(failed?'red':done?'positive':'')+'">'+label+' · '+stamp(retry.at)+
+  (detail?' · '+esc(detail):'')+'</small>';
+}
 function requestEntry(r){
  const url='https://www.bilibili.com/video/'+encodeURIComponent(r.video)+'/'+
   (r.page?'?p='+encodeURIComponent(r.page):r.cid?'?cid='+encodeURIComponent(r.cid):'');
  const part=(r.page?' · P'+esc(r.page):'')+(r.cid?' · CID '+esc(r.cid):'');
  const info=r.status?taskLabel(r)+' · '+(states[r.status]||'状态未知'):'';
- const error=r.outcome==='error'?'HTTP '+esc(r.code):r.error?' · '+esc(reasons[r.error]||r.error):'';
+ const error=r.outcome==='error'?'HTTP '+r.code+' · '+(requestReasons[r.reason]||'请求失败'):
+  r.error?' · '+(reasons[r.error]||'任务失败'):'';
+ const fallback=r.community==='fallback';
+ const route=fallback?'社区不可用 · 转 AI 流程':r.community==='recovered'?'切换社区线路成功':'';
+ const note=route?'<small class="'+(fallback?'amber':'positive')+'">'+route+'</small>':'';
+ const details=r.communityDetail?'<details><summary>查询线路</summary><small>'+esc(r.communityDetail)+'</small></details>':'';
  return '<div class="record request"><div class="title"><a class="video" href="'+url+'" target="_blank" rel="noopener noreferrer">'+esc(titleOf(r))+'</a>'+
   '<div class="meta">'+videoMeta(r)+part+'</div></div><div class="method">'+devices[deviceOf(r.device)]+
   '<small>'+stamp(r.at)+'</small></div><small class="'+(error?'red':r.outcome==='hit'?'positive':'')+'">'+
-  esc(requestOutcomes[r.outcome]||'未知')+'</small><div class="chips"><small>'+esc(info)+error+'</small></div></div>';
+  esc(requestOutcomes[r.outcome]||'未知')+'</small><div class="chips"><small>'+esc(info+error)+'</small>'+
+  retryLabel(r.retry)+note+details+'</div></div>';
 }
 function scanEntry(run){
  const items=run.items||[],failed=run.status==='failed',running=run.status==='running';
@@ -101,7 +121,8 @@ function scanEntry(run){
   return '<div class="part"><div class="title"><a class="video" href="'+url+'" target="_blank" rel="noopener noreferrer">'+esc(titleOf(item))+'</a>'+
     '<div class="meta">'+videoMeta(item)+(item.cid?' · CID '+esc(item.cid):'')+'</div></div>'+
     '<div class="decision '+(item.decision==='queued'?'positive':item.decision==='deferred'?'red':'')+'">'+
-    (item.retry?'重试 · ':'')+label+(item.reason?'<small>'+esc(item.reason)+'</small>':'')+'</div></div>';
+    (item.retry?'重试 · ':'')+label+(item.reason?'<small>'+esc(item.reason)+'</small>':'')+
+    (item.retryAt?'<small>重查 '+local(item.retryAt)+' · '+esc(outcomes[item.retryDecision]||'已处理')+'</small>':'')+'</div></div>';
  }).join('');
  const extra=run.kind==='legacy'?'历史记录只有汇总，未保存逐条明细。':failed?'本轮未完成，已保留错误信息。':running?'正在扫描，明细将随快照更新。':'本轮没有需要处理的视频。';
  const window=run.since?'范围 '+local(run.since)+' 至 '+local(run.at)+' · ':'';
@@ -144,6 +165,7 @@ function runtimeEntry(j){
   '<span>'+esc(reason)+'</span>'+(j.part?'<span>'+esc(j.part)+'</span>':'')+(state?'<small>'+state+'</small>':'')+detail+'</div>';
 }
 function failureEntry(j){
+ if(j.outcome==='error')return requestEntry(j);
  if(j.times)return runtimeEntry(j);
  if(!j.video&&j.error)return '<div class="entry"><small>'+local(j.at)+'</small><b class="red">历史任务失败</b><span>'+esc(j.error)+'</span><small>旧日志未保存视频关联</small></div>';
  if(!j.video)return '<div class="entry"><small>'+local(j.at)+'</small><b class="red">'+esc(j.stage)+'</b><span>'+esc(j.reason)+'</span></div>';
@@ -217,6 +239,7 @@ function render(){
  const issues=date?[...groupEvents(data.events.filter(byDay)),...(data.failures||[]).filter(byDay),
   ...history.filter(r=>r.status==='failed').map(r=>({at:r.at,stage:'关注扫描失败',reason:r.error}))]:
   [...groupEvents(errors),...failures,...scanFailures];
+ if(tab==='error')issues.push(...(data.requests||[]).filter(r=>r.outcome==='error'&&(date?byDay(r):within(r.at,limits))));
  const rows={
   requests:(data.requests||[]).filter(r=>within(r.at,limits)&&(device==='all'||deviceOf(r.device)===device)&&matches(r)),
   jobs:results.filter(j=>(!ads||j.ads.length)&&(!$("#long").checked||coverage(j)>.5)&&filterVideo(j)&&(!slot||within(j.updated,slot))),
@@ -312,6 +335,8 @@ function mergeProgress(){
  for(const req of data.requests||[]){
   const job=live.get(req.ref);
   if(job){req.status=job.status;req.error=job.error}
+  const retried=live.get(req.retry?.ref);
+  if(retried)req.retry.status=retried.status;
  }
  data.now=Math.max(data.now,progress.now);
  if(!data.jobs.some(j=>j.status==='gpu_running'))data.gpu=null;

@@ -53,7 +53,7 @@ def test_count_once_across_lookups_polling_and_replays(client):
         assert tuple(db.execute("SELECT origin,engine FROM jobs").fetchone()) == ("realtime", "CPU")
 
 
-def test_non_ai_responses_are_not_cache_hits(client, monkeypatch):
+def test_community_and_fallback_are_not_cache_hits(client, monkeypatch):
     q = client.app.state.queue
     monkeypatch.setattr(api, "community", lambda *a: {"7": [{"startMs": 1000, "endMs": 5000}]})
     assert client.post("/v1/jobs", headers=AUTH, json=BODY).json()["source"] == "community"
@@ -62,7 +62,10 @@ def test_non_ai_responses_are_not_cache_hits(client, monkeypatch):
         raise api.ScanError("unavailable")
 
     monkeypatch.setattr(api, "community", fail)
-    assert client.post("/v1/jobs", headers=AUTH, json=BODY).status_code == 503
+    assert client.post("/v1/jobs", headers=AUTH, json=BODY).json()["status"] == "queued"
+    with q.db() as db:
+        row = db.execute("SELECT outcome,community FROM playback_requests ORDER BY id DESC").fetchone()
+        assert tuple(row) == ("created", "fallback")
     assert totals(q) == (2, 0)
 
 
@@ -241,16 +244,17 @@ def test_device_request_outcomes_and_page(client, monkeypatch):
 
     monkeypatch.setattr(api, "community", fail)
     unknown = {**AUTH, "X-BSS-Playback-Device": "untrusted"}
-    assert client.post("/v1/jobs", headers=unknown, json=BODY).status_code == 503
+    first = client.post("/v1/jobs", headers=unknown, json=BODY).json()
     q = client.app.state.queue
     job = q.submit(BV, "7", 60, gpu=True)["jobId"]
+    assert first["jobId"] == job
     assert client.post("/v1/jobs", headers=headers, json=BODY).json()["jobId"] == job
     with q.db() as db:
         assert [tuple(r) for r in db.execute(
             "SELECT device,outcome,code,cid,page,job FROM playback_requests ORDER BY id"
         )] == [
             ("tv", "community", 200, "7", 2, None),
-            ("unknown", "error", 503, "7", None, None),
+            ("unknown", "created", 200, "7", None, job),
             ("tv", "reused", 200, "7", None, job),
         ]
     assert totals(q) == (3, 0)
@@ -282,3 +286,113 @@ def test_client_metadata_persists_on_community_and_cache_hit(client, monkeypatch
 def test_reject_invalid_metadata(client, invalid):
     assert client.post("/v1/jobs", headers=AUTH, json={**BODY, **invalid}).status_code == 422
     assert totals(client.app.state.queue) == (0, 0)
+
+
+def test_blocked_redirects_trigger_ai_and_deduplicate(client, monkeypatch, caplog):
+    import httpx
+
+    from sponsor import watch
+
+    seen = []
+
+    def blocked(req):
+        seen.append(req.url.host)
+        assert req.url.host in watch.PRIMARY + watch.BACKUPS
+        assert "authorization" not in req.headers and "cookie" not in req.headers
+        return httpx.Response(302, headers={"Location": "https://not-approved.invalid/private?token=secret"})
+
+    state = client.app.state
+    monkeypatch.setattr(api, "community", watch.community)
+    state.http.close()
+    state.http = httpx.Client(transport=httpx.MockTransport(blocked))
+    first = client.post("/v1/jobs", headers=AUTH, json=BODY)
+    assert first.status_code == 200 and first.json()["status"] == "queued"
+    assert client.post("/v1/jobs", headers=AUTH, json=BODY).json()["jobId"] == first.json()["jobId"]
+    assert seen == list(watch.PRIMARY + watch.BACKUPS)
+    with state.queue.db() as db:
+        entries = db.execute("SELECT outcome,community,community_detail FROM playback_requests ORDER BY id").fetchall()
+        assert entries[0]["outcome"] == "created" and entries[0]["community"] == "fallback"
+        assert entries[0]["community_detail"].count("跳转域名未获信任") == len(seen)
+        assert "secret" not in entries[0]["community_detail"] + caplog.text
+        assert entries[1]["outcome"] == "reused" and entries[1]["community"] is None
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
+
+
+def test_bad_primary_range_then_mirror_hit(client, monkeypatch):
+    import httpx
+
+    from sponsor import watch
+
+    def reply(req):
+        if req.url.host == watch.PRIMARY[0]:
+            raise httpx.ReadTimeout("timeout")
+        end = 999 if req.url.host == watch.PRIMARY[1] else 6
+        return httpx.Response(200, json=[{"videoID": BV, "segments": [
+            {"cid": "7", "category": "sponsor", "segment": [2, end]},
+        ]}])
+
+    state = client.app.state
+    state.http.close()
+    state.http = httpx.Client(transport=httpx.MockTransport(reply))
+    monkeypatch.setattr(api, "community", watch.community)
+    result = client.post("/v1/jobs", headers=AUTH, json=BODY)
+    assert result.json()["source"] == "community"
+    assert result.json()["segments"][0]["endMs"] == 6000
+    assert state.queue.next_job() is None
+    with state.queue.db() as db:
+        entry = db.execute("SELECT * FROM playback_requests").fetchone()
+        assert entry["community"] == "recovered" and "请求超时" in entry["community_detail"]
+        assert watch.BACKUPS[0] in entry["community_detail"]
+
+
+def test_community_failure_does_not_hide_other_submission_errors(client, monkeypatch):
+    def unavailable(*args):
+        raise api.ScanError("secret")
+
+    def full(*args, **kwargs):
+        raise OverflowError
+
+    monkeypatch.setattr(api, "community", unavailable)
+    monkeypatch.setattr(client.app.state.queue, "submit_with_creation", full)
+    response = client.post("/v1/jobs", headers=AUTH, json=BODY)
+    assert response.status_code == 429
+    with client.app.state.queue.db() as db:
+        row = db.execute("SELECT code,reason,community,community_detail FROM playback_requests").fetchone()
+        assert tuple(row) == (429, "queue_full", "fallback", None)
+
+
+def test_legacy_503_retries_preserve_original_request_and_match_only_same_device_part():
+    def row(at, outcome, device="phone", cid="7", status=None):
+        return {
+            "at": at, "device": device, "video": BV, "cid": cid, "outcome": outcome, "status": status,
+            "code": 503 if outcome == "error" else 200, "job": "a" * 32 if status else None,
+        }
+
+    rows = [
+        row(179, "created", status="ready"), row(170, "community", device="tv"),
+        row(130, "hit", cid="8", status="ready"), row(114, "error"),
+        row(100, "error"), row(99, "error", cid=None), row(-300, "error"),
+    ]
+    collect.link_retries(rows)
+    for request in rows[3:5]:
+        assert request["code"] == 503 and request["reason"] == "community_unavailable"
+        assert request["retry"]["at"] == 179 and request["retry"]["status"] == "ready"
+        assert request["retry"]["ref"] == rows[0]["ref"]
+    assert "retry" not in rows[5] and "retry" not in rows[6]
+    assert "a" * 32 not in str(rows)
+
+
+def test_concurrent_fallback_and_batch_share_job(client, monkeypatch):
+    q = client.app.state.queue
+    created = []
+
+    def race(*args):
+        created.append(q.submit(BV, "7", 60, gpu=True)["jobId"])
+        raise api.ScanError("unavailable")
+
+    monkeypatch.setattr(api, "community", race)
+    response = client.post("/v1/jobs", headers=AUTH, json=BODY)
+    assert response.status_code == 200 and response.json()["jobId"] == created[0]
+    with q.db() as db:
+        assert [tuple(r) for r in db.execute("SELECT origin,engine,status FROM jobs")] == [("batch", "CPU", "queued")]
+        assert tuple(db.execute("SELECT outcome,community FROM playback_requests").fetchone()) == ("reused","fallback")
