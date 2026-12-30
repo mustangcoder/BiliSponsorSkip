@@ -138,6 +138,10 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
                 settings.current.cacheEpoch,
             ),
         )
+        val diagnostics = DiagnosticOverlay(controller::diagnosis)
+        diagnostics.enabled = settings.ai.diagnosticsEnabled
+        settings.ai.diagnosticsChanged = { diagnostics.enabled = it }
+        uiLifecycle.diagnostics = diagnostics
         val videoLabelRepository = VideoLabelRepository(
             client = SponsorBlockClient { settings.current.serverUrl },
             settings = settings,
@@ -364,6 +368,9 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     private class UiLifecycleRelay {
         @Volatile
+        var diagnostics: DiagnosticOverlay? = null
+
+        @Volatile
         private var identityHook: VideoIdentityHook? = null
 
         fun attachIdentity(identityHook: VideoIdentityHook) {
@@ -400,6 +407,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
 
         fun onActivityResumed(activity: Activity) {
+            if (DiagnosticOverlay.supports(activity.javaClass.name)) diagnostics?.onActivityResumed(activity)
             identityHook?.onActivityResumed(activity)
             playerUi?.onActivityResumed(activity)
             submissionUi?.onActivityResumed(activity)
@@ -409,6 +417,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
 
         fun onActivityPaused(activity: Activity) {
+            diagnostics?.onActivityPaused(activity)
             identityHook?.onActivityPaused(activity)
             playerUi?.onActivityPaused(activity)
             submissionUi?.onActivityPaused(activity)
@@ -418,6 +427,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
 
         fun onActivityDestroyed(activity: Activity) {
+            diagnostics?.onActivityPaused(activity)
             identityHook?.onActivityDestroyed(activity)
             playerUi?.onActivityDestroyed(activity)
             submissionUi?.onActivityDestroyed(activity)

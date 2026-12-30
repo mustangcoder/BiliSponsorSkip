@@ -44,6 +44,8 @@ internal class BiliSettingsEntryInjector(
     private val classLoader: ClassLoader,
 ) {
     fun install() {
+        runCatching { installDiagnosticSwitch() }
+            .onFailure { Log.e("无法挂载诊断开关，使用 AI 设置内的开关", it) }
         val fragmentClass = Class.forName(PREFERENCES_FRAGMENT_CLASS, false, classLoader)
         XposedHelpers.findAndHookMethod(
             fragmentClass,
@@ -65,6 +67,21 @@ internal class BiliSettingsEntryInjector(
         )
     }
 
+    private fun installDiagnosticSwitch() {
+        val type = Class.forName(PREFERENCE_CLASS, false, classLoader)
+        val bind = type.declaredMethods.single { it.name == "onBindViewHolder" && it.parameterCount == 1 }
+        XposedBridge.hookMethod(bind, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                if (param.hasThrowable() || param.thisObject.javaClass != type) return
+                runCatching {
+                    val row = XposedHelpers.getObjectField(param.args[0], "itemView") as? View ?: return
+                    val key = XposedHelpers.callMethod(param.thisObject, "getKey")
+                    settings.ai.bindDiagnostics(row, key == AI_ENTRY_KEY)
+                }.onFailure { Log.e("绑定 AI 诊断开关失败", it) }
+            }
+        })
+    }
+
     private fun injectEntry(fragment: Any) {
         val screen = XposedHelpers.callMethod(fragment, "getPreferenceScreen") ?: return
         if (XposedHelpers.callMethod(screen, "findPreference", ENTRY_KEY) != null) return
@@ -80,9 +97,10 @@ internal class BiliSettingsEntryInjector(
         installClickListener(preferenceClass, preference) { openSettings(activity) }
         val added = XposedHelpers.callMethod(screen, "addPreference", preference) as? Boolean ?: false
         val ai = preferenceClass.getConstructor(Context::class.java).newInstance(activity)
-        XposedHelpers.callMethod(ai, "setKey", "bilisponsorskip_ai_settings")
+        XposedHelpers.callMethod(ai, "setKey", AI_ENTRY_KEY)
         XposedHelpers.callMethod(ai, "setTitle", "空降助手 · AI 广告识别")
-        XposedHelpers.callMethod(ai, "setSummary", "可选的自建转录服务，默认关闭")
+        XposedHelpers.callMethod(ai, "setSummary", "点此配置 AI 识别")
+        runCatching { XposedHelpers.callMethod(ai, "setSingleLineTitle", false) }
         XposedHelpers.callMethod(ai, "setOrder", 1)
         runCatching { XposedHelpers.callMethod(ai, "setIconSpaceReserved", false) }
         installClickListener(preferenceClass, ai) { settings.ai.show(activity) }
@@ -169,6 +187,7 @@ internal class BiliSettingsEntryInjector(
         const val PREFERENCES_FRAGMENT_CLASS =
             "com.bilibili.app.preferences.BiliPreferencesActivity\$BiliPreferencesFragment"
         const val PREFERENCE_CLASS = "androidx.preference.Preference"
+        const val AI_ENTRY_KEY = "bilisponsorskip_ai_settings"
         const val ENTRY_KEY = "bilisponsorskip_settings_entry"
         const val ENTRY_TITLE = "哔哩空降助手"
         const val ENTRY_SUMMARY = "SponsorBlock 片段跳过、提交与投票设置"

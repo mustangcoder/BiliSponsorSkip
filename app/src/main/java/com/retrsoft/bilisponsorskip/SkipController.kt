@@ -230,6 +230,48 @@ internal class SkipController(
 
     fun currentVideo(): VideoKey? = activeVideo.get()
 
+    // 只读内存中的播放和请求状态，不主动读取播放器或触发社区、AI 请求。
+    fun diagnosis(): PlaybackStatus {
+        val key = currentVideo()
+        val now = System.currentTimeMillis()
+        val preferences = settings.current
+        val mode = preferences.categoryMode("sponsor")
+        val config = settings.ai.config
+        val segments = key?.let { segmentCache[it] }?.takeIf { it.expiresAt > now }?.segments
+        val community = when {
+            !preferences.enabled -> "空降助手已关闭"
+            key == null -> "等待视频信息"
+            segments != null -> {
+                val count = segments.count { it.category == "sponsor" && it.actionType == SponsorBlockClient.ACTION_SKIP }
+                if (count == 0) "无赞助标记" else "已有 $count 段赞助标记"
+            }
+            key in loading -> "正在查询"
+            (retryAfter[key] ?: 0) > now -> "查询失败 · 等待重试"
+            else -> "等待查询"
+        }
+        val status = when {
+            !preferences.enabled -> "未提交 · 空降助手已关闭"
+            !config.enabled -> "未提交 · AI 开关已关闭"
+            !config.active -> "未提交 · 请检查 AI 设置"
+            mode == CategoryMode.DISABLED -> "未提交 · 赞助分类已关闭"
+            key == null -> "未提交 · 等待 BV 号和 CID"
+            else -> ai.diagnostic(key) ?: "未提交 · 等待播放进度"
+        }
+        val player = when {
+            !playerHookReady && playerRef?.get() == null -> "等待播放器挂钩"
+            lastCheckedPositionMs == null -> "等待播放进度"
+            now - lastPositionAt > 4000 -> "进度暂停 · ${currentPositionMs / 1000} 秒"
+            else -> "进度 ${currentPositionMs / 1000} 秒"
+        }
+        val skip = when (mode) {
+            CategoryMode.DISABLED -> "赞助分类关闭"
+            CategoryMode.SHOW_OVERLAY -> "仅提示"
+            CategoryMode.MANUAL_SKIP -> "手动跳过"
+            CategoryMode.AUTO_SKIP -> "自动跳过"
+        }
+        return PlaybackStatus(config.active, player, key, community, status, skip)
+    }
+
     fun categoryColor(category: String, preview: Boolean): Int = settings.current.categoryColor(category, preview)
 
     fun bindPlayerNotice(notice: InteractivePlayerNotice) {

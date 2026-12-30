@@ -1,15 +1,14 @@
 package com.retrsoft.bilisponsorskip
 
+import android.util.Base64
 import org.json.JSONObject
-import java.io.IOException
 import java.net.URI
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
-import java.util.Base64
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManagerFactory
 import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 
 internal data class AiConfig(
     val enabled: Boolean = false,
@@ -29,6 +28,9 @@ internal data class AiJob(
     val id: String,
     val finished: Boolean,
     val segments: List<SponsorBlockClient.Segment>,
+    val status: String,
+    val progress: Int,
+    val community: Boolean,
 )
 
 internal fun parseAiJob(raw: String, key: SkipController.VideoKey): AiJob {
@@ -37,7 +39,7 @@ internal fun parseAiJob(raw: String, key: SkipController.VideoKey): AiJob {
     val id = data.getString("jobId")
     require(id.matches(Regex("[a-f0-9]{32}")))
     val status = data.getString("status")
-    if (status == "failed") throw IOException("AI 识别失败")
+    if (status == "failed") throw TaskFailure(data.optString("error"))
     require(status in setOf("queued", "transcribing", "ready"))
     val duration = data.get("durationMs") as Int
     val processed = data.get("processedMs") as Int
@@ -61,7 +63,7 @@ internal fun parseAiJob(raw: String, key: SkipController.VideoKey): AiJob {
             lastEnd = end
         }
     }
-    return AiJob(id, status == "ready", segments)
+    return AiJob(id, status == "ready", segments, status, (processed * 100L / duration).toInt(), source == "community")
 }
 
 internal fun combineSegments(
@@ -82,7 +84,7 @@ internal fun combineSegments(
 // 仅本模块的专属服务连接信任私有 CA。系统主机名验证保持开启。
 private val personalTls by lazy {
     val cert = CertificateFactory.getInstance("X.509").generateCertificate(
-        Base64.getDecoder().decode(BuildConfig.AI_CA).inputStream(),
+        Base64.decode(BuildConfig.AI_CA, Base64.DEFAULT).inputStream(),
     )
     val roots = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
         load(null, null)
@@ -131,7 +133,8 @@ internal fun requestAi(config: AiConfig, key: SkipController.VideoKey, job: Stri
             val payload = PlaybackInfo.payload(key.bvid, key.cid)
             connection.outputStream.use { it.write(payload.toString().toByteArray()) }
         }
-        if (connection.responseCode != 200) throw IOException("AI HTTP ${connection.responseCode}")
+        val code = connection.responseCode
+        if (code != 200) throw HttpFailure(code)
         val raw = connection.inputStream.bufferedReader().use { reader ->
             val buf = CharArray(4096)
             buildString {
@@ -155,6 +158,7 @@ internal class AiFeed(private val onChanged: () -> Unit) {
         var job: AiJob? = null
         var nextAt = 0L
         var failures = 0
+        var diagnostic = "等待提交"
     }
 
     private var current: Session? = null
@@ -168,6 +172,9 @@ internal class AiFeed(private val onChanged: () -> Unit) {
     }
 
     @Synchronized
+    fun diagnostic(key: SkipController.VideoKey): String? = current?.takeIf { it.key == key }?.diagnostic
+
+    @Synchronized
     fun segments(key: SkipController.VideoKey): List<SponsorBlockClient.Segment> =
         current?.takeIf { it.key == key }?.job?.segments.orEmpty()
 
@@ -178,9 +185,15 @@ internal class AiFeed(private val onChanged: () -> Unit) {
             ?: Session(key, config).also { current = it }
         if (session.job?.finished == true || now < session.nextAt) return
         session.nextAt = Long.MAX_VALUE
+        val job = session.job
+        val action = if (job == null) "提交" else "查询"
+        session.diagnostic = if (job == null) "等待提交" else job.summary()
         executor.execute {
-            if (synchronized(this) { current !== session }) return@execute
-            val result = runCatching { requestAi(config, key, session.job?.id) }
+            synchronized(this) {
+                if (current !== session) return@execute
+                session.diagnostic = if (job == null) "正在提交" else "查询中 · ${job.summary()}"
+            }
+            val result = runCatching { requestAi(config, key, job?.id) }
             val changed = synchronized(this) {
                 if (current !== session) return@execute
                 val previous = session.job?.segments.orEmpty()
@@ -192,10 +205,17 @@ internal class AiFeed(private val onChanged: () -> Unit) {
                         2 -> System.currentTimeMillis() + 60_000L
                         else -> Long.MAX_VALUE
                     }
+                    val retry = when (session.failures) {
+                        1 -> "10 秒后重试"
+                        2 -> "60 秒后重试"
+                        else -> "重试结束"
+                    }
+                    session.diagnostic = "$action 失败 · ${failureLabel(result.exceptionOrNull())} · $retry"
                     session.job = null
                 } else {
                     session.failures = 0
                     session.job = received
+                    session.diagnostic = received.summary()
                     session.nextAt = System.currentTimeMillis() + 3_000L
                 }
                 session.job?.segments.orEmpty() != previous
