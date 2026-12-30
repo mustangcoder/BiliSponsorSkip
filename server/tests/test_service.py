@@ -14,12 +14,15 @@ body = {"videoId": "BV1pXUrzZETB", "cid": "44675957702"}
 
 
 @pytest.fixture
-def api(tmp_path, monkeypatch):
+def api(tmp_path, monkeypatch, request):
+    primary = getattr(request, "param", "")
+    monkeypatch.setenv("INFERAFT_API_KEY", primary)
     monkeypatch.setenv("CLIENT_TOKEN", "c" * 32)
     monkeypatch.setenv("WORKER_TOKEN", "w" * 32)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     monkeypatch.setenv("DB_PATH", str(tmp_path / "jobs.db"))
     app = create_app(schedule=False)
+    assert app.state.inferaft_key == primary
     with TestClient(app, raise_server_exceptions=True) as http:
         yield http
 
@@ -33,6 +36,7 @@ def test_access_and_input(api):
     assert api.post("/internal/claim", headers=worker).status_code == 204
 
 
+@pytest.mark.parametrize("api", ["", "primary"], indirect=True)
 def test_two_workers_and_deepseek_contract(api, monkeypatch):
     from sponsor import api as service
 
@@ -43,7 +47,8 @@ def test_two_workers_and_deepseek_contract(api, monkeypatch):
             return httpx.Response(
                 200, json={"code": 0, "data": [{"cid": int(body["cid"]), "page": 1, "duration": 40}]}
             )
-        assert request.url.host == "api.deepseek.com"
+        assert request.url.host == ("inferaft.com" if state.inferaft_key else "api.deepseek.com")
+        assert request.headers["authorization"] == "Bearer " + (state.inferaft_key or "fake")
         msg = json.loads(json.loads(request.content)["messages"][1]["content"])
         assert msg == [[0, "在骑行"], [1, "开始推广"], [2, "领券购买"], [3, "继续骑行"]]
         return httpx.Response(
@@ -175,9 +180,11 @@ def test_transcribe_only_keeps_text_private_without_llm(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "asr.db"))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("ASR_ONLY", "1")
+    monkeypatch.setenv("INFERAFT_API_KEY", "unused")
     monkeypatch.setattr(service, "detect", lambda *args: pytest.fail("只转录时禁止调用模型"))
     app = create_app(schedule=False)
     with TestClient(app) as http:
+        assert not app.state.inferaft_key
         q = app.state.queue
         job = q.submit(body["videoId"], body["cid"], 120)["jobId"]
         path = "/v1/jobs/" + job
@@ -223,3 +230,38 @@ def test_repeat_play_after_gpu_result_needs_no_network(api, ads):
     result = api.post("/v1/jobs", json=body, headers=client).json()
     assert result["status"] == "ready" and result["segments"] == ads and result["jobId"] == job
     assert state.queue.next_job() is None
+
+
+def test_provider_keys_must_be_distinct(monkeypatch):
+    monkeypatch.setenv("CLIENT_TOKEN", "c" * 32)
+    monkeypatch.setenv("WORKER_TOKEN", "w" * 32)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test")
+    monkeypatch.setenv("INFERAFT_API_KEY", "test")
+    with pytest.raises(ValueError, match="Inferaft"):
+        create_app(schedule=False)
+
+
+@pytest.mark.parametrize("path", ["pagelist", "playurl"])
+def test_playback_does_not_retry_missing_media(api, path):
+    from sponsor import api as service
+
+    calls = []
+
+    def reply(req):
+        calls.append(req.url.path)
+        if req.url.path.endswith(path):
+            return httpx.Response(404)
+        return httpx.Response(200, json={"code": 0, "data": [{"cid": int(body["cid"]), "duration": 60}]})
+
+    state = api.app.state
+    state.http.close()
+    state.http = httpx.Client(transport=httpx.MockTransport(reply))
+    first = api.post("/v1/jobs", json=body, headers=client)
+    if path == "playurl":
+        assert first.status_code == 200
+        service.tick(state)
+    else:
+        assert first.status_code == 422
+    second = api.post("/v1/jobs", json=body, headers=client)
+    assert second.status_code == 422 and second.json()["detail"] == "video_unavailable"
+    assert calls == ["/x/player/pagelist"] + (["/x/player/playurl"] if path == "playurl" else [])

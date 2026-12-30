@@ -21,12 +21,20 @@ def command(*args, timeout=12):
 
 def read_logs(lines):
     errors, claims = [], []
+    groups = {}
+    last_missing = None
     for line in lines:
         try:
             at = int(float(line.split()[0]))
         except (ValueError, IndexError):
             continue
-        if "claim job=" in line:
+        group = re.search(r"\bgroup=([0-9a-f]{12})\b", line)
+        if "GPU 轮询恢复" in line and group:
+            for event in groups.pop(group[1], []):
+                event["recoveredAt"] = at
+        elif "B站请求失败 path=playurl code=-404" in line:
+            last_missing = at
+        elif "claim job=" in line:
             item = re.search(r"worker=(colo|rack|alt) start=\d+ ms=(\d+)", line)
             if item:
                 claims.append([at, item[1], int(item[2])])
@@ -47,14 +55,31 @@ def read_logs(lines):
             )
             detail = re.search(r"type=([A-Za-z0-9_]+)", line)
             status = re.search(r"http=(\d{3})", line)
-            errors.append(
-                {
-                    "at": at,
-                    "stage": stage,
-                    "reason": (detail[1] if detail else "Timeout")
-                    + (" · HTTP " + status[1] if status else ""),
-                }
-            )
+            reason = (detail[1] if detail else "Timeout") + (" · HTTP " + status[1] if status else "")
+            event = {"at": at, "stage": stage, "reason": reason}
+            if stage == "Kaggle 批次" and group:
+                event["group"] = group[1]
+                groups.setdefault(group[1], []).append(event)
+                op = re.search(r"\bop=(datasets_create|datasets_status|kernels_push|kernels_status|kernels_output)\b", line)
+                if op:
+                    event["op"] = op[1]
+                cause = re.search(r"\bcause=([A-Za-z]{1,32}(?:Error|Timeout))\b", line)
+                if cause:
+                    event["reason"] = cause[1]
+                for field in ("exit", "retry"):
+                    value = re.search(rf"\b{field}=(-?\d{{1,5}})\b", line)
+                    if value:
+                        event[field] = int(value[1])
+            if stage == "批量音频下载":
+                part = re.search(r"\bvideo=(BV[a-zA-Z0-9]{10}) cid=(\d{1,19})\b", line)
+                if part:
+                    event["part"] = part[1] + " · CID " + part[2]
+                if "code=-404" in line:
+                    event["reason"] = "B 站播放接口返回 -404"
+                elif not part and reason == "SourceError" and last_missing is not None and 0 <= at - last_missing <= 1:
+                    event["reason"] = "SourceError · 同期播放接口返回 -404"
+                last_missing = None
+            errors.append(event)
     return errors, claims
 
 
@@ -164,7 +189,7 @@ def snapshot(archive=None):
             "-o",
             "short-unix",
             "-g",
-            "claim job=|GPU 批次暂未完成|批量音频下载失败|超过五分钟未收到转录",
+            "claim job=|GPU 批次暂未完成|GPU 轮询恢复|批量音频下载失败|B站请求失败 path=playurl code=-404|超过五分钟未收到转录",
         )
     except (OSError, subprocess.SubprocessError):
         # 日志只补充运行异常与节点领取量，不能阻止任务和请求计数刷新。
@@ -180,6 +205,23 @@ def snapshot(archive=None):
         list(row)
         for row in db.execute(
             "SELECT at,requests,hits FROM playback_counts WHERE at>=? AND requests>0 ORDER BY at",
+            (now - 8 * 86400,),
+        )
+    ]
+    device_since = db.execute("SELECT started FROM metric_epochs WHERE name='devices'").fetchone()[0]
+    requests = [
+        dict(row)
+        for row in db.execute(
+            """SELECT r.at,r.device,r.video,r.cid,r.page,r.outcome,r.code,
+                      COALESCE(j.status, CASE WHEN f.job IS NOT NULL THEN 'failed' END) AS status,
+                      COALESCE(j.origin,f.origin) AS origin, c.device AS creator,
+                      COALESCE(j.error,f.error) AS error, v.title,v.author,v.mid,v.published,v.unavailable
+               FROM playback_requests r
+               LEFT JOIN jobs j ON j.id=r.job
+               LEFT JOIN job_failures f ON f.job=r.job
+               LEFT JOIN playback_requests c ON c.job=r.job AND c.outcome='created'
+               LEFT JOIN video_info v ON v.video=r.video
+               WHERE r.at>=? ORDER BY r.at DESC,r.id DESC""",
             (now - 8 * 86400,),
         )
     ]
@@ -200,8 +242,10 @@ def snapshot(archive=None):
     ]
     jobs = []
     for row in db.execute("""SELECT j.id,j.video,j.cid,j.duration,j.status,j.created,j.updated,j.processed,j.segments,j.error,
-                    j.origin,j.engine AS source,v.title,v.author,v.mid,v.published,v.unavailable
-             FROM jobs j LEFT JOIN video_info v ON v.video=j.video ORDER BY j.updated DESC"""):
+                    j.origin,j.engine AS source,c.device AS creator,v.title,v.author,v.mid,v.published,v.unavailable
+             FROM jobs j LEFT JOIN video_info v ON v.video=j.video
+             LEFT JOIN playback_requests c ON c.job=j.id AND c.outcome='created'
+             ORDER BY j.updated DESC"""):
         j = dict(row)
         jid = j.pop("id")
         j["ref"] = hashlib.sha256(jid.encode()).hexdigest()[:12]
@@ -239,6 +283,8 @@ def snapshot(archive=None):
         "jobs": jobs,
         "trackingSince": tracking_since,
         "playback": playback,
+        "deviceSince": device_since,
+        "requests": requests,
         "logsAvailable": logs is not None,
         "scans": scans,
         "scanFrom": cutoff,

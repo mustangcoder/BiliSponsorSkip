@@ -6,9 +6,9 @@ const duration=ms=>{const s=Math.floor(ms/1000);return (s>=3600?pad(Math.floor(s
 const sum=(a,f)=>a.reduce((n,x)=>n+f(x),0);
 const count=(a,f)=>a.filter(f).length;
 const hour=3600,day=86400;
-let data,span='last',tab='jobs',page=1,slot=null,fetching=false;
+let data,span='today',tab='jobs',page=1,slot=null,fetching=false;
 const states={gpu_wait:'等待打包',gpu_running:'等待 GPU 结果',gpu_analyze:'待分析',queued:'等待音轨',transcribing:'转录与分析',failed:'失败',ready:'已完成'};
-const reasons={media_failed:'音轨获取失败',analysis_failed:'分析未完成',gpu_result_invalid:'GPU 回执无效',gpu_failed:'GPU 作业失败',worker_timeout:'节点超时',no_speech:'未识别到语音',download_failed:'下载失败',no_audio:'无公开音轨'};
+const reasons={video_unavailable:'稿件暂不可见',media_failed:'音轨获取失败',analysis_failed:'分析未完成',gpu_result_invalid:'GPU 回执无效',gpu_failed:'GPU 作业失败',worker_timeout:'节点超时',no_speech:'未识别到语音',download_failed:'下载失败',no_audio:'无公开音轨'};
 function period(){
  const now=data.now,midnight=Math.floor((now+28800)/day)*day-28800;
  if(span==='last')return [midnight-6*hour,Math.min(now,midnight+6*hour)];
@@ -22,12 +22,35 @@ const labels={realtime:'实时播放',batch:'批量扫描',unknown:'来源未知
 const taken=j=>j.origin==='batch'&&j.source==='CPU';
 const percent=(n,total)=>total?(100*n/total).toFixed(1)+'%':'—';
 
+const devices={phone:'手机',tv:'电视',unknown:'未区分'};
+const deviceOf=d=>d==='tv'||d==='phone'?d:'unknown';
+const stamp=t=>local(t)+':'+pad(t%60);
+const taskLabel=j=>j.origin==='realtime'&&j.creator&&j.creator!=='unknown'?
+ devices[deviceOf(j.creator)]+'发起':labels[originOf(j)];
+function renderDevices(rows,limits,total,hits){
+ const since=data.deviceSince,active=Number.isFinite(since)&&since<limits[1];
+ const older=total-rows.length,oldHits=hits-count(rows,r=>r.outcome==='hit');
+ $('#devices').innerHTML=Object.entries(devices).map(([key,label])=>{
+  const list=rows.filter(r=>deviceOf(r.device)===key);
+  if(!list.length&&key==='unknown')return '';
+  const n=list.length,h=count(list,r=>r.outcome==='hit');
+  const last=n?stamp(list[0].at).replace(' ','\n'):'—';
+  const cells=active?[n,h,percent(h,n),count(list,r=>r.outcome==='created'),last]:['—','—','—','—','—'];
+  return '<tr><th scope="row"><button data-device="'+key+'" title="查看'+label+'请求">'+label+'</button></th>'+
+   cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+ }).join('');
+ $('#deviceNote').textContent=(Number.isFinite(since)?'设备统计始于 '+stamp(since):'暂无设备统计')+
+  (older>0?' · 所选时段另有 '+older+' 次历史请求（命中 '+oldHits+' 次），仅计入总数。':'')+
+  ' · 点击设备查看明细，新建任务只计首次入队。';
+}
+
 function renderSummary(results,limits){
  const [start,end]=limits;
  const since=data.trackingSince;
  const available=Number.isFinite(since)&&since<end&&Array.isArray(data.playback);
  const tracked=available?data.playback.filter(([at])=>within(at,limits)):[];
  const requests=sum(tracked,x=>x[1]),hits=sum(tracked,x=>x[2]);
+ renderDevices((data.requests||[]).filter(r=>within(r.at,limits)),limits,requests,hits);
  $('#requests').textContent=available?requests:'—';
  $('#hits').textContent=available?hits:'—';
  $('#rate').textContent=percent(hits,requests);
@@ -47,7 +70,7 @@ function renderSummary(results,limits){
  $('#takeover').textContent=(available?'批量中 '+moved+' 条由 CPU 接管。':'')+
   (unknown?'历史任务来源未知，单独统计。':'');
 }
-const outcomes={queued:'新入队',community:'社区已标记',cached:'复用已有任务',deferred:'待重试',unsupported:'时长超限',pending:'处理中'};
+const outcomes={unavailable:'稿件暂不可见',queued:'新入队',community:'社区已标记',cached:'复用已有任务',deferred:'待重试',unsupported:'时长超限',pending:'处理中'};
 const runKinds={regular:'定时扫描',daily:'24 小时查漏',repair:'指定补录',legacy:'历史摘要'};
 const openRuns=new Set();
 let archived=null;
@@ -57,6 +80,18 @@ function videoMeta(j){
  const author=j.author||'UP 主待补充';
  const name=j.mid?'<a target="_blank" rel="noopener noreferrer" href="https://space.bilibili.com/'+encodeURIComponent(j.mid)+'" title="UID '+esc(j.mid)+'">'+esc(author)+'</a>':esc(author);
  return '<span>'+name+'</span>'+esc(j.video)+(j.published?' · 发布 '+local(j.published):'');
+}
+const requestOutcomes={created:'新建任务',hit:'缓存命中',reused:'复用已有任务',community:'社区已标记',failed:'已有任务失败',error:'请求失败'};
+function requestEntry(r){
+ const url='https://www.bilibili.com/video/'+encodeURIComponent(r.video)+'/'+
+  (r.page?'?p='+encodeURIComponent(r.page):r.cid?'?cid='+encodeURIComponent(r.cid):'');
+ const part=(r.page?' · P'+esc(r.page):'')+(r.cid?' · CID '+esc(r.cid):'');
+ const info=r.status?taskLabel(r)+' · '+(states[r.status]||'状态未知'):'';
+ const error=r.outcome==='error'?'HTTP '+esc(r.code):r.error?' · '+esc(reasons[r.error]||r.error):'';
+ return '<div class="record request"><div class="title"><a class="video" href="'+url+'" target="_blank" rel="noopener noreferrer">'+esc(titleOf(r))+'</a>'+
+  '<div class="meta">'+videoMeta(r)+part+'</div></div><div class="method">'+devices[deviceOf(r.device)]+
+  '<small>'+stamp(r.at)+'</small></div><small class="'+(error?'red':r.outcome==='hit'?'positive':'')+'">'+
+  esc(requestOutcomes[r.outcome]||'未知')+'</small><div class="chips"><small>'+esc(info)+error+'</small></div></div>';
 }
 function scanEntry(run){
  const items=run.items||[],failed=run.status==='failed',running=run.status==='running';
@@ -75,16 +110,44 @@ function scanEntry(run){
   '<small>'+local(run.at)+'</small><b>'+esc(runKinds[run.kind]||'定时扫描')+'</b>'+status+
   '<span>动态 '+(run.videos??'—')+'</span><span class="positive">入队 '+(run.queued??0)+'</span>'+
   '<span>已有标记 '+(run.community??0)+'</span><span>复用 '+(run.cached??0)+'</span>'+
-  '<span>待重查 '+(run.deferred??0)+'</span><span>时长超限 '+(run.unsupported??0)+'</span></summary>'+
+  (run.unavailable?'<span>不可见 '+run.unavailable+'</span>':'')+'<span>待重查 '+(run.deferred??0)+'</span><span>时长超限 '+(run.unsupported??0)+'</span></summary>'+
   '<div class="scan-body"><div class="hint">'+window+'关注 '+(run.following??'—')+' 人'+
   (run.retries?' · 含上轮待重查 '+run.retries+' 条':'')+(run.finished?' · 结束 '+local(run.finished):'')+'</div>'+
   (detail||'<p>'+extra+'</p>')+'</div></details>';
 }
 
+const operations={datasets_create:'上传数据集',datasets_status:'查询数据集',kernels_push:'提交转录',kernels_status:'查询转录状态',kernels_output:'回收转录结果'};
+function groupEvents(events){
+ const grouped=[],last=new Map();
+ for(const e of events){
+  const key=JSON.stringify([e.stage,e.reason,e.group,e.op,e.exit,e.part]);
+  const previous=last.get(key);
+  const gap=e.stage==='批量音频下载'?7200:150;
+  if(previous&&(e.group||e.at-previous.at<=gap)){
+   previous.at=e.at;previous.times.push(e.at);previous.retry=e.retry;
+  }else{
+   const row={...e,times:[e.at]};
+   grouped.push(row);last.set(key,row);
+  }
+ }
+ return grouped;
+}
+function runtimeEntry(j){
+ const range=j.times.length>1?stamp(j.times[0])+' 至 '+stamp(j.at):stamp(j.at);
+ const op=operations[j.op]||'';
+ const stage=j.stage+(op?' · '+op:'');
+ const reason=j.reason.replace('CalledProcessError',j.group?'命令执行失败':'命令执行失败（旧日志未保存原因）')+
+  (j.exit!=null?' · 退出码 '+j.exit:'');
+ const state=j.recoveredAt?'轮询已恢复 · '+stamp(j.recoveredAt):j.retry?'当时计划 '+j.retry+' 秒后重试':'';
+ const detail=j.times.length>1?'<details><summary>'+j.times.length+' 次同类记录</summary><small>'+j.times.map(stamp).join(' · ')+'</small></details>':'';
+ return '<div class="entry"><small>'+range+'</small><b class="'+(j.recoveredAt?'positive':'red')+'">'+esc(stage)+'</b>'+
+  '<span>'+esc(reason)+'</span>'+(j.part?'<span>'+esc(j.part)+'</span>':'')+(state?'<small>'+state+'</small>':'')+detail+'</div>';
+}
 function failureEntry(j){
+ if(j.times)return runtimeEntry(j);
  if(!j.video&&j.error)return '<div class="entry"><small>'+local(j.at)+'</small><b class="red">历史任务失败</b><span>'+esc(j.error)+'</span><small>旧日志未保存视频关联</small></div>';
  if(!j.video)return '<div class="entry"><small>'+local(j.at)+'</small><b class="red">'+esc(j.stage)+'</b><span>'+esc(j.reason)+'</span></div>';
- const retry=j.retried?'重试于 '+local(j.retried)+' · '+(states[j.retryStatus]||'已重新入队'):'尚未重试';
+ const retry=j.error==='video_unavailable'&&!j.retried?'已停止重试':j.retried?'重试于 '+local(j.retried)+' · '+(states[j.retryStatus]||'已重新入队'):'尚未重试';
  return '<div class="entry"><small>'+local(j.at)+'</small><b class="red">'+esc(reasons[j.error]||j.error||'任务失败')+'</b>'+(j.detail?'<small>'+esc(j.detail)+'</small>':'')+
   '<span>'+esc(titleOf(j))+' · CID '+esc(j.cid)+'</span><span>'+labels[originOf(j)]+' · '+esc(j.engine)+'</span><small>'+retry+'</small></div>';
 }
@@ -122,7 +185,7 @@ function render(){
  $('#live').className=ok&&!stale?'tag':'tag amber';
  $('#clock').textContent='快照 '+local(data.at).slice(6);
  $('#warning').hidden=!stale&&ok&&logs;
- $('#warning').textContent=stale?'采集延迟，最近一次成功采集于 '+local(data.at):!ok?'协调器或手机入口未运行，请检查服务。':'系统日志暂不可用，运行事件和节点领取量不完整。扫描、任务和请求统计正常。';
+ $('#warning').textContent=stale?'采集延迟，最近一次成功采集于 '+local(data.at):!ok?'协调器或配对入口未运行，请检查服务。':'系统日志暂不可用，运行事件和节点领取量不完整。扫描、任务和请求统计正常。';
  $('#range').textContent=local(start)+' — '+local(end)+'  ·  北京时间';
  const cards=[['完成识别',results.length,'条','处理时长 '+duration(total)],['检出广告',hit.length,'条','检出占比 '+(results.length?(100*hit.length/results.length).toFixed(1)+'%':'—')],['广告片段',ranges.length,'段','合计 '+duration(saved)+' · 过半 '+count(hit,j=>coverage(j)>.5)+' 条'],['关注扫描',scans.length,'次','扫描失败 '+scanFailures.length+' 次 · 任务失败 '+failures.length+' 次']];
  $('#kpi').innerHTML=cards.map(([name,n,u,desc])=>'<div class="stat"><span>'+name+'</span><strong>'+n+'<b>'+u+'</b></strong><small>'+desc+'</small></div>').join('');
@@ -142,27 +205,33 @@ function render(){
  }).join('');
  const ads=$('#ads').checked,search=$('#filter').value.toLowerCase().trim();
  const origin=$('#origin').value;
- const filterVideo=j=>(origin==='all'||originOf(j)===origin||(origin==='taken'&&taken(j)))&&
-  (j.video+' '+j.cid+' '+j.title+' '+j.author).toLowerCase().includes(search);
+ const device=$('#device').value;
+ const matches=j=>(j.video+' '+j.cid+' '+j.title+' '+j.author).toLowerCase().includes(search);
+ const filterVideo=j=>(device==='all'||(j.origin==='realtime'&&deviceOf(j.creator)===device))&&(origin==='all'||originOf(j)===origin||(origin==='taken'&&taken(j)))&&matches(j);
  const date=$('#scanDay').value;
  $('#historyTools').hidden=tab!=='scan'&&tab!=='error';
  $('#scanDay').max=dateKey(data.now);
  $('#dateLabel').textContent=date?'仅下方列表按日期显示':'跟随顶部时间范围';
  const byDay=x=>dateKey(x.at)===date;
  const history=date?(archived?.day===date?archived.scans:data.scans.filter(byDay)):scans;
- const issues=date?[...data.events.filter(byDay),...(data.failures||[]).filter(byDay),
+ const issues=date?[...groupEvents(data.events.filter(byDay)),...(data.failures||[]).filter(byDay),
   ...history.filter(r=>r.status==='failed').map(r=>({at:r.at,stage:'关注扫描失败',reason:r.error}))]:
-  [...errors,...failures,...scanFailures];
+  [...groupEvents(errors),...failures,...scanFailures];
  const rows={
+  requests:(data.requests||[]).filter(r=>within(r.at,limits)&&(device==='all'||deviceOf(r.device)===device)&&matches(r)),
   jobs:results.filter(j=>(!ads||j.ads.length)&&(!$("#long").checked||coverage(j)>.5)&&filterVideo(j)&&(!slot||within(j.updated,slot))),
   doing:pending.filter(filterVideo),scan:[...history].reverse(),error:issues.sort((a,b)=>b.at-a.at)
  }[tab];
- $('#tools').hidden=tab!=='jobs'&&tab!=='doing';
+ $('#tools').hidden=!['jobs','doing','requests'].includes(tab);
+ $('#origin').hidden=tab==='requests';
  $('#ads').parentElement.hidden=tab!=='jobs';$('#long').parentElement.hidden=tab!=='jobs';
  const pages=Math.max(1,Math.ceil(rows.length/10));page=Math.min(page,pages);
  const list=rows.slice((page-1)*10,page*10);
  let html='';
- if(tab==='jobs'||tab==='doing'){
+ if(!list.length){
+  const empty=tab==='doing'&&!pending.length?'当前没有等待或处理中的任务':'没有匹配的记录';
+  html='<div class="empty">'+empty+'</div>';
+ }else if(tab==='jobs'||tab==='doing'){
   html='<div class="record recHead"><span>视频 / UP 主</span><span>任务来源 / 转录</span><span>'+(tab==='jobs'?'完成时间':'提交时间')+'</span><span>识别结果</span></div>';
   html+=list.map(j=>{
    const url='https://www.bilibili.com/video/'+encodeURIComponent(j.video)+'/?cid='+encodeURIComponent(j.cid);
@@ -172,14 +241,15 @@ function render(){
    const engine=taken(j)?'CPU 接管':j.origin&&['CPU','GPU'].includes(j.source)?j.source:'—';
    const chips=j.ads.map(([a,b])=>open+'href="'+url+'&amp;t='+Math.floor(a/1000)+'" title="定位到广告起点">'+duration(a)+' – '+duration(b)+' ↗</a>').join('');
    const status=tab==='doing'?'<small>'+esc(j.status==='gpu_running'&&data.gpu?data.gpu.state:states[j.status]||j.status)+(j.processed?' · '+Math.floor(j.processed/j.duration*100)+'%':'')+'</small>':chips?'':'<small>未检出广告</small>';
-   return '<div class="record"><div class="title">'+open+'class="video" title="'+esc(titleOf(j))+'" href="'+url+'">'+esc(titleOf(j))+'</a><div class="meta">'+videoMeta(j)+' · '+duration(j.duration)+'</div></div><small class="method"><span class="kind '+kind+'">'+labels[kind]+'</span> · '+engine+'</small><small>'+local(tab==='jobs'?j.updated:j.created)+'</small><div class="chips">'+alert+status+chips+'</div></div>';
+   return '<div class="record"><div class="title">'+open+'class="video" title="'+esc(titleOf(j))+'" href="'+url+'">'+esc(titleOf(j))+'</a><div class="meta">'+videoMeta(j)+' · '+duration(j.duration)+'</div></div><small class="method"><span class="kind '+kind+'">'+taskLabel(j)+'</span> · '+engine+'</small><small>'+local(tab==='jobs'?j.updated:j.created)+'</small><div class="chips">'+alert+status+chips+'</div></div>';
   }).join('');
- }else if(tab==='scan')html=list.map(scanEntry).join('');
+ }else if(tab==='requests')html=list.map(requestEntry).join('');
+ else if(tab==='scan')html=list.map(scanEntry).join('');
  else html=list.map(failureEntry).join('');
  if(date&&archived?.day===date&&archived.failed&&(tab==='scan'||tab==='error')){
   html='<div class="empty">历史扫描读取失败，请重试</div>';
  }
- $('#table').innerHTML=html+(html?'':'<div class="empty">'+(tab==='doing'&&!pending.length?'当前没有等待或处理中的任务':'没有匹配的记录')+'</div>');
+ $('#table').innerHTML=html;
  document.querySelectorAll('details.scan').forEach(el=>el.ontoggle=()=>{
   if(el.open)openRuns.add(el.dataset.run);else openRuns.delete(el.dataset.run);
  });
@@ -209,7 +279,7 @@ function draw(results,start,end){
   svg+='</g>';
  });
  $('#chart').innerHTML=svg+'</svg>';
- $('#chart').onclick=e=>{const g=e.target.closest('[data-idx]');if(!g)return;const t=bins[Number(g.dataset.idx)][0];slot=[t,t+step];$('#origin').value='all';$('#filter').value='';$('#ads').checked=false;$('#long').checked=false;switchTab('jobs');$('.records').scrollIntoView({behavior:'smooth'});};
+ $('#chart').onclick=e=>{const g=e.target.closest('[data-idx]');if(!g)return;const t=bins[Number(g.dataset.idx)][0];slot=[t,t+step];$('#device').value='all';$('#origin').value='all';$('#filter').value='';$('#ads').checked=false;$('#long').checked=false;switchTab('jobs');$('.records').scrollIntoView({behavior:'smooth'});};
 }
 function switchTab(key){
  tab=key;page=1;if(tab!=='jobs')slot=null;
@@ -221,7 +291,13 @@ document.querySelectorAll('#period button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('#period button').forEach(a=>a.classList.toggle('on',a===b));if(data)render();
 });
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
-for(const el of [$('#origin'),$('#filter'),$('#ads'),$('#long')])el.oninput=()=>{page=1;if(data)render()};
+function openRequests(device){
+ $('#filter').value='';$('#device').value=device;
+ switchTab('requests');$('.records').scrollIntoView({behavior:'smooth'});
+}
+$('#devices').onclick=e=>{if(e.target.dataset.device)openRequests(e.target.dataset.device)};
+$('#recent').onclick=()=>{$('[data-span=day]').click();openRequests('all')};
+for(const el of [$('#device'),$('#origin'),$('#filter'),$('#ads'),$('#long')])el.oninput=()=>{page=1;if(data)render()};
 $('#scanDay').onchange=()=>{if(data)loadArchive()};
 $('#resetDay').onclick=()=>{$('#scanDay').value='';archived=null;page=1;if(data)render()};
 $('#logout').onclick=async()=>{const r=await fetch('/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(r.ok)location.replace('/')};

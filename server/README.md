@@ -1,6 +1,6 @@
 # 自建 AI 广告识别服务
 
-用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后还会访问 DeepSeek。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
+用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后会调用 DeepSeek 官方接口或优先使用已配置的 Inferaft。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
 
 ## 安装
 
@@ -20,7 +20,11 @@ cp -n .env.example .env
 python -c 'import secrets;print(secrets.token_urlsafe(32));print(secrets.token_urlsafe(32))'
 ```
 
-将两行随机值分别填入本机 .env 的 CLIENT_TOKEN 和 WORKER_TOKEN。如果只转录，设置 ASR_ONLY=1 并保留密钥为空。使用广告识别时填入 DEEPSEEK_API_KEY。不要提交、截图或把整个文件分发给节点。默认模型为 deepseek-flash，可通过 DEEPSEEK_MODEL 切换。真实模型请求可能计费，按 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 核对。模型只接收编号及语句，不接收音频、BV 号、CID 或客户端令牌。
+将两行随机值分别填入本机 .env 的 CLIENT_TOKEN 和 WORKER_TOKEN。如果只转录，设置 ASR_ONLY=1 并保留密钥为空。使用广告识别时填入 DEEPSEEK_API_KEY。不要提交、截图或把整个文件分发给节点。默认模型为 deepseek-flash，可通过 DEEPSEEK_MODEL 切换。真实模型请求可能计费，按 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 核对。模型只接收提示词、编号及语句，不接收音频、BV 号、CID 或客户端令牌。
+
+如需优先使用 [Inferaft](https://inferaft.com/docs)，在协调器的 .env 填入独立的 `INFERAFT_API_KEY` 并重启协调器。留空时只使用 DeepSeek 官方接口。请核对 Inferaft 工作区的免费资格、额度和付费设置。程序无法根据 HTTP 成功响应判断是否扣费。
+
+实时播放和批量分析共用同一策略。每次需要分析新转录时先请求一次 Inferaft 的 `deepseek-v4.1-flash`，连接超时 5 秒，读取超时 20 秒。网络异常、HTTP 报错、响应截断、JSON 或区间校验失败时，将相同短句发给 DeepSeek 官方接口，沿用原有模型和重试策略。有效的无广告结果直接采用。两边均失败时按分析失败处理，下次分析仍优先使用 Inferaft。已有缓存不重跑。
 
 ```bash
 set -a
@@ -45,7 +49,7 @@ bash download-model.sh
 python -m sponsor.worker
 ```
 
-同机可用 http://127.0.0.1:8765。可将协调器和一个节点放在 ColoCrossing，再在 RackNerd 放一个节点。每台先开一个常驻进程，Altare 若加入可从 1 线程开始。节点运行时不需要 DeepSeek 密钥。节点的音频分片通过网络传输，PCM 每分钟约 1.92 MB。
+同机可用 http://127.0.0.1:8765。可将协调器和一个节点放在 ColoCrossing，再在 RackNerd 放一个节点。每台先开一个常驻进程，Altare 若加入可从 1 线程开始。节点运行时不需要模型密钥。节点的音频分片通过网络传输，PCM 每分钟约 1.92 MB。
 
 ## Android 单人版
 
@@ -62,7 +66,7 @@ python -m sponsor.worker
 2. 填入协调器 HTTPS 根地址和 CLIENT_TOKEN，开启后保存。更换地址需要重新输入令牌。凭证保存在宿主应用私有偏好中，不经过跨应用设置广播。不要在此填写 DeepSeek 密钥或节点令牌。
 3. 保持模块总开关开启，按需设置“赞助/恰饭”模式。推荐先试手动跳过。播放进度触发异步提交，约每 3 秒查询，切换分 P 或关闭功能会使旧回执失效。社区接口失败或 404 不影响 AI 查询。AI 暂不可用时保留社区功能。冷启动时广告可能先于识别结果出现，不能保证跳过片头。
 
-服务端能看到视频标识及网络来源。任务运行时会暂存音频和转录。广告任务结束或失败后删除分片行，纯转录模式的保留时间见下文。广告结果以视频标识和 CID 为键持久保存，未检出广告也会保存。只要 SQLite 数据库保留，重复播放就直接复用。失败任务 60 秒后可重新提交。删除数据库记录不等同于安全擦除磁盘或备份。AI 查询的隐私影响与社区接口不同。
+服务端能看到视频标识及网络来源。通过鉴权与参数校验的实时 AI 请求在协调器数据库持久记录请求时间、设备类型、视频标识、分 P、关联任务及处理结果，供私人看板统计。请求明细不保存设备令牌、配对码或 IP。任务运行时会暂存音频和转录。广告任务结束或失败后删除分片行，纯转录模式的保留时间见下文。广告结果以视频标识和 CID 为键持久保存，未检出广告也会保存。只要 SQLite 数据库保留，重复播放就直接复用。失败任务 60 秒后可重新提交。删除数据库记录不等同于安全擦除磁盘或备份。AI 查询的隐私影响与社区接口不同。
 
 ## 关注投稿批处理（可选，默认关闭）
 
@@ -70,14 +74,14 @@ python -m sponsor.worker
 
 1. 在运行协调器的账号下安装 Kaggle CLI（实测版本 2.2.6），完成登录，用 `kaggle quota` 确认 GPU 配额。安装 `python -m pip install -r requirements-watch.txt`，保留 server/kaggle/transcribe.py。为每批预留至少 3 GB 临时空间。
 2. 在本机 .env 中设置 WATCH_UID 为自己的 B 站数字 UID，WATCH_SESSION_FILE 为专用会话文件路径，WATCH_KAGGLE_OWNER 为已登录的 Kaggle 用户名。保持 WATCH_ENABLED=0，按上文加载环境变量后，在可信终端执行 `python -m sponsor.login`。用 B 站 App 扫码并核对账号。登录工具会替换指定会话文件，权限 600，目录须已存在。请勿将二维码、会话文件或密钥交给转录节点。
-3. 仅在允许上传所选音轨至 Kaggle 和使用计费的 DeepSeek API 时，将 WATCH_ENABLED 设为 1，ASR_ONLY 设为 0，重新加载环境并重启协调器。首次立即读取最近 24 小时，此后每 30 分钟按上次成功读取时间扫描，额外回看 5 分钟并去重。重启后从数据库恢复。登录失效需重新扫码，读取失败时 5 分钟后重试，游标不推进。
+3. 仅在允许上传所选音轨至 Kaggle、向已配置的服务商发送转录文本并接受官方 API 计费时，将 WATCH_ENABLED 设为 1，ASR_ONLY 设为 0，重新加载环境并重启协调器。首次立即读取最近 24 小时，此后每 30 分钟按上次成功读取时间扫描，额外回看 5 分钟并去重。重启后从数据库恢复。登录失效需重新扫码，读取失败时 5 分钟后重试，游标不推进。
 4. 扫描只对登录账号自己的关注视频动态生效。按关注 UID 过滤和 BV 号去重，动态流未展示的投稿可能遗漏。通过 [Re:BilibiliSponsorBlock 节点列表](https://github.com/BilibiliSponsorBlock/server_list/blob/main/data/servers.json) 中的服务只读查询 BV 哈希前缀，精确匹配 BV、CID、sponsor 和 skip。命中时跳过对应分 P，异常时留在本机重试。扫描器不提交、修改或投票。按需接口沿用客户端的社区与 AI 合并流程。
 5. 仅下载公开音轨。每批最多 64 个分 P、合计最多 24 小时、音轨总量最多 1.5 GiB，按先后串行提交私有 Kaggle 数据集与私有 GPU 脚本。每批共享一次排队和模型加载。脚本加载 SenseVoiceSmall，使用 CUDA、8 片一组和词级时间戳。对齐失败的短片使用整片边界，时间精度会下降。没有可用 GPU 时任务失败，不转给 CPU 节点。Kaggle 侧会保留私有音频、脚本、输出和日志，需按自己的保留策略清理。文件使用随机任务号，音频内容自身仍可能暴露观看偏好。
-6. 仅协调器接收转录并校验任务号、时长、时间顺序，再调用 DeepSeek。批量按整 P 一次分析，按需任务按下方的滚动窗口分析。永久保存成功结果，包含空列表。服务仅保存自己的结果，不向社区回写 AI 标记。播放已在 GPU 排队的分 P 时复用任务号，按下方规则优先交给 CPU。登录态只用于 B 站账号接口，Kaggle 不接收关注列表、登录态或 DeepSeek 密钥。
+6. 仅协调器接收转录并校验任务号、时长、时间顺序，再按上述顺序调用模型。批量按整 P 一次分析，按需任务按下方的滚动窗口分析。永久保存成功结果，包含空列表。服务仅保存自己的结果，不向社区回写 AI 标记。播放已在 GPU 排队的分 P 时复用任务号，按下方规则优先交给 CPU。登录态只用于 B 站账号接口，Kaggle 不接收关注列表、登录态或模型密钥。
 
 ### 排障
 
-只读检查 SQLite 中 jobs 按 status 的计数，watch_state 为成功扫描时间，watch_pending 为待重试视频，gpu_batch 记录当前批次。gpu_wait 等待打包，gpu_running 等待 Kaggle，gpu_analyze 等待本地分析，客户端统一看到 queued。批次状态每分钟检查一次。下载失败延后 30 分钟，超过一天标为失败。社区状态不明会在下一次扫描重试。提交回执丢失时仅查询同名脚本版本 1，避免重复消耗额度。若提交明确失败且 Kaggle 中不存在该脚本，停止协调器并核实账号、额度和该批次的私有数据集后，将该批次的 stage 从 submitted 调回 data 才会重新提交。停用定时任务需关闭 WATCH_ENABLED 并重启，已提交到 Kaggle 的任务仍可能继续运行。
+只读检查 SQLite 中 jobs 按 status 的计数，watch_state 为成功扫描时间，watch_pending 为待重试视频，gpu_batch 记录当前批次。gpu_wait 等待打包，gpu_running 等待 Kaggle，gpu_analyze 等待本地分析，客户端统一看到 queued。批次状态通常每分钟检查一次。连续异常时依次等待 60、120、240、300 秒，之后最多等待 300 秒，轮询恢复后回到 60 秒。下载失败通常延后 30 分钟，超过一天标为失败。B 站视频接口首次返回 HTTP 404 或业务码 -404 时立即停止重试。分 P 列表不可见时按视频记录，播放地址不可见时只记录对应 CID。记录持久保存，重启、补扫、重播都不会重新请求已标记的资源，已完成的识别结果仍可命中。单个 CDN 链接失效时继续尝试备用链接。社区接口的 404 仍按社区查询规则处理。社区状态不明会在下一次扫描重试。提交回执丢失时仅查询同名脚本版本 1，避免重复消耗额度。若提交明确失败且 Kaggle 中不存在该脚本，停止协调器并核实账号、额度和该批次的私有数据集后，将该批次的 stage 从 submitted 调回 data 才会重新提交。停用定时任务需关闭 WATCH_ENABLED 并重启，已提交到 Kaggle 的任务仍可能继续运行。
 
 ## 接口与诊断
 
@@ -108,7 +112,7 @@ ruff check sponsor tests kaggle
 
 ## 仅转录模式
 
-协调器设置 `ASR_ONLY=1` 后，即使环境中存在 DeepSeek 密钥，也不会加载或调用它。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
+协调器设置 `ASR_ONLY=1` 后，不加载 Inferaft 和 DeepSeek 密钥，也不调用模型。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
 
 沿用 POST /v1/jobs 提交视频，GET /v1/jobs/{jobId} 查询进度。仅转录模式完成后返回 `transcribed`，用相同客户端令牌 GET /v1/jobs/{jobId}/transcript 取回 `lines`。每项的 start 和 end 为对应分 P 起点算起的毫秒数，text 为识别文字。未完成时返回 409，转录完成一小时后不可读并在下次定时清理时删除。节点令牌不能读取转录结果。此模式不向 Android 提供广告判定。
 

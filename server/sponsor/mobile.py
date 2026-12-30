@@ -68,9 +68,10 @@ def create_mobile(upstream, binding, invite_hash, tv_invite_hash=""):
             temp.chmod(0o600)
             temp.replace(path)
 
-    def forward(path, body=None):
+    def forward(path, body=None, *, device=None):
+        headers = {"X-BSS-Playback-Device": device} if device else {}
         try:
-            resp = upstream.post(path, json=body) if body is not None else upstream.get(path)
+            resp = upstream.post(path, json=body, headers=headers) if body is not None else upstream.get(path)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
@@ -96,7 +97,8 @@ def create_mobile(upstream, binding, invite_hash, tv_invite_hash=""):
     @app.post("/v1/jobs")
     def submit(video: Video, authorization: str = Header(""), x_bss_device: str = Header("")):
         check(authorization, x_bss_device)
-        return forward("/v1/jobs", video.model_dump())
+        # 仅使用通过绑定校验的设备类型，不转发外部传入的统计头。
+        return forward("/v1/jobs", video.model_dump(), device=x_bss_device or "phone")
 
     @app.get("/v1/jobs/{job}")
     def get_job(job: str, authorization: str = Header(""), x_bss_device: str = Header("")):

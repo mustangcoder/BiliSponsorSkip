@@ -7,7 +7,7 @@ import time
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("uvicorn.error")
 
 
 class Utterance(BaseModel):
@@ -71,12 +71,16 @@ PROMPT = """你是中文视频的商业植入剪辑审核员。用户输入是 [
 
 
 def detect(
-    client: httpx.Client, lines: list[Utterance], key: str, model: str, scope: str = "完整分 P"
+    client: httpx.Client,
+    lines: list[Utterance],
+    key: str,
+    model: str,
+    scope: str = "完整分 P",
+    inferaft_key: str = "",
 ) -> list[dict]:
     if not lines:
         return []
     payload = {
-        "model": model,
         "messages": [
             {"role": "system", "content": PROMPT + "\n当前输入范围为" + scope + "。"},
             {
@@ -85,27 +89,33 @@ def detect(
             },
         ],
         "response_format": {"type": "json_object"},
-        "thinking": {"type": "disabled"},
         "temperature": 0,
         "max_tokens": 2048,
     }
+    if inferaft_key:
+        try:
+            content = _completion(
+                client,
+                "https://inferaft.com/v1/chat/completions",
+                inferaft_key,
+                {**payload, "model": "deepseek-v4.1-flash"},
+                timeout=httpx.Timeout(20, connect=5),
+            )
+            result = _segments(content, lines)
+        except (httpx.HTTPError, ValueError) as exc:
+            # 只记录分类，不把响应原文、转录或密钥写入日志。
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            log.warning("Inferaft 分析失败，切换至 DeepSeek 官方接口 type=%s http=%s", type(exc).__name__, status)
+        else:
+            log.info("Inferaft 分析完成 segments=%d", len(result))
+            return result
+
+    payload.update(model=model, thinking={"type": "disabled"})
     for attempt in range(3):
         try:
-            response = client.post(
-                "https://api.deepseek.com/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json=payload,
-                timeout=60,
-            )
-            response.raise_for_status()
-            choices = response.json().get("choices")
-            if not choices or choices[0].get("finish_reason") != "stop":
-                raise ValueError("模型未完整返回")
-            content = choices[0]["message"].get("content")
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("模型返回空内容")
+            content = _completion(client, "https://api.deepseek.com/chat/completions", key, payload, timeout=60)
             break
-        except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (
                 429,
                 500,
@@ -118,6 +128,40 @@ def detect(
                 raise
             log.warning("DeepSeek 请求未完成，准备重试 attempt=%d error=%s", attempt + 1, type(exc).__name__)
             time.sleep(2**attempt)
+    result = _segments(content, lines)
+    log.info("DeepSeek 官方接口分析完成 segments=%d", len(result))
+    return result
+
+
+def _completion(client, url, key, payload, timeout):
+    response = client.post(
+        url,
+        headers={"Authorization": f"Bearer {key}"},
+        json=payload,
+        timeout=timeout,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except RecursionError as exc:
+        raise ValueError("模型响应嵌套过深") from exc
+    if not isinstance(data, dict) or data.get("error"):
+        raise ValueError("模型响应异常")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("模型缺少有效选项")
+    choice = choices[0]
+    if choice.get("finish_reason") != "stop":
+        raise ValueError("模型未完整返回")
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("模型返回空内容")
+    return content
+
+
+def _segments(content: str, lines: list[Utterance]) -> list[dict]:
     spans = Decision.model_validate_json(content).ads
     result = []
     previous = -1

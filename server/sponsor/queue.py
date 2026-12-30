@@ -56,6 +56,17 @@ class Queue:
                 CREATE TABLE IF NOT EXISTS playback_counts (
                     at INTEGER PRIMARY KEY, requests INTEGER NOT NULL, hits INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS metric_epochs (
+                    name TEXT PRIMARY KEY, started INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS playback_requests (
+                    id INTEGER PRIMARY KEY, at INTEGER NOT NULL, device TEXT NOT NULL,
+                    video TEXT NOT NULL, cid TEXT, page INTEGER, job TEXT,
+                    outcome TEXT NOT NULL, code INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS requests_by_time ON playback_requests(at);
+                CREATE UNIQUE INDEX IF NOT EXISTS request_creator ON playback_requests(job)
+                    WHERE outcome='created';
                 CREATE TABLE IF NOT EXISTS foreground (
                     slot INTEGER PRIMARY KEY CHECK(slot=1), job TEXT REFERENCES jobs(id) ON DELETE CASCADE
                 );
@@ -121,13 +132,23 @@ class Queue:
                 (int(time.time()),),
             )
 
-    def record_playback(self, at, hit):
+            db.execute(
+                "INSERT OR IGNORE INTO metric_epochs VALUES('devices',?)", (int(time.time()),)
+            )
+
+    def record_playback(self, at, hit, *, event=None):
         with self.db(True) as db:
             db.execute(
                 """INSERT INTO playback_counts(at,requests,hits) VALUES(?,1,?)
                    ON CONFLICT(at) DO UPDATE SET requests=requests+1,hits=hits+excluded.hits""",
                 (at, int(hit)),
             )
+            if event is not None:
+                db.execute(
+                    """INSERT INTO playback_requests(at,device,video,cid,page,job,outcome,code)
+                       VALUES(:at,:device,:video,:cid,:page,:job,:outcome,:code)""",
+                    {"at": at, **event},
+                )
 
     @contextmanager
     def db(self, write=False):
@@ -206,6 +227,32 @@ class Queue:
             db.execute("UPDATE gpu_dispatch SET claimed=1 WHERE batch=?", (batch,))
             return jobs
 
+    def unavailable(self, video, cid=None):
+        # 分 P 列表的 404 影响整个稿件。播放接口只影响对应 CID，复用持久失败记录。
+        with self.db() as db:
+            row = db.execute(
+                """SELECT 1 FROM video_info WHERE video=? AND unavailable=1
+                   UNION ALL
+                   SELECT 1 FROM job_failures WHERE video=? AND cid=?
+                       AND error='video_unavailable' AND retry_job IS NULL LIMIT 1""",
+                (video, video, cid),
+            ).fetchone()
+            return row is not None
+
+    @staticmethod
+    def mark_unavailable(db, video):
+        db.execute(
+            """INSERT INTO video_info(video,unavailable) VALUES(?,1)
+               ON CONFLICT(video) DO UPDATE SET unavailable=1""",
+            (video,),
+        )
+        db.execute("DELETE FROM watch_pending WHERE video=?", (video,))
+        db.execute(
+            """UPDATE jobs SET status='failed',error='video_unavailable',updated=?
+               WHERE video=? AND status='gpu_wait'""",
+            (time.time(), video),
+        )
+
     def cached(self, video, cid, *, playback=False):
         with self.db(playback) as db:
             row = db.execute(
@@ -217,10 +264,15 @@ class Queue:
             return self._response(row)
 
     def submit(self, video, cid, seconds, *, gpu=False, playback=False):
+        result, _ = self.submit_with_creation(video, cid, seconds, gpu=gpu, playback=playback)
+        return result
+
+    def submit_with_creation(self, video, cid, seconds, *, gpu=False, playback=False):
         with self.db(True) as db:
-            job, _ = self.enqueue(db, video, cid, seconds, gpu=gpu, playback=playback)
+            job, created = self.enqueue(db, video, cid, seconds, gpu=gpu, playback=playback)
             # 在同一事务内返回提交时的状态，避免把首次提交误记为缓存命中。
-            return self._response(db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone())
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+            return self._response(row), created
 
     def enqueue(self, db, video, cid, seconds, *, gpu=False, playback=False):
         # 扫描记录和任务创建共用事务；并发播放先入队时，扫描按复用计数。

@@ -96,7 +96,7 @@ async def snapshot(request):
         titles = json.loads(TITLES.read_text())
     except (ValueError, OSError):
         titles = {}
-    for job in snap["jobs"]:
+    for job in snap["jobs"] + snap.get("requests", []):
         cached = titles.get(job["video"]) or []
         for index, field in enumerate(("title", "author", "mid", "published")):
             if not job.get(field) and len(cached) > index:

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .media import MAX_SECONDS, SourceError, pages
+from .media import MAX_SECONDS, SourceError, VideoUnavailable, pages
 
 log = logging.getLogger("uvicorn.error")
 PRIMARY = ("bsb.prts.cc", "bsb.mugendaimewtype.com")
@@ -170,8 +170,7 @@ def save_info(db, records):
         INSERT INTO video_info(video,title,author,mid,published) VALUES(?,?,?,?,?)
         ON CONFLICT(video) DO UPDATE SET
             title=coalesce(excluded.title,title), author=coalesce(excluded.author,author),
-            mid=coalesce(excluded.mid,mid), published=coalesce(excluded.published,published),
-            unavailable=CASE WHEN excluded.title IS NULL THEN unavailable ELSE 0 END
+            mid=coalesce(excluded.mid,mid), published=coalesce(excluded.published,published)
     """,
         records,
     )
@@ -180,6 +179,15 @@ def save_info(db, records):
 def _process(client, q, run, uid, video, retry):
     cid = ""
     try:
+        if q.unavailable(video):
+            with q.db(True) as db:
+                db.execute(
+                    """UPDATE watch_items SET decision='unavailable',reason='此前分 P 接口返回 404'
+                       WHERE run=? AND video=? AND decision='pending'""",
+                    (run, video),
+                )
+                db.execute("DELETE FROM watch_pending WHERE uid=? AND video=?", (uid, video))
+            return
         marked = None
         parts = pages(client, video)
         for part in parts:
@@ -189,6 +197,8 @@ def _process(client, q, run, uid, video, retry):
                 raise ValueError("分 P 无效")
             if q.cached(video, cid):
                 decision = "cached"
+            elif q.unavailable(video, cid):
+                decision = "unavailable"
             elif not 0 < seconds <= MAX_SECONDS:
                 decision = "unsupported"
             else:
@@ -209,9 +219,16 @@ def _process(client, q, run, uid, video, retry):
             cid = ""
     except (ScanError, SourceError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         reason = type(exc).__name__
-        log.warning("分 P 待重试 type=%s", reason)
         with q.db(True) as db:
             db.execute("DELETE FROM watch_items WHERE run=? AND video=? AND decision='pending'", (run, video))
+            if isinstance(exc, VideoUnavailable):
+                db.execute(
+                    "INSERT OR REPLACE INTO watch_items VALUES(?,?,?,'unavailable',?,?)",
+                    (run, video, cid, exc.detail, retry),
+                )
+                q.mark_unavailable(db, video)
+                return
+            log.warning("分 P 待重试 type=%s", reason)
             db.execute(
                 "INSERT OR REPLACE INTO watch_items VALUES(?,?,?,'deferred',?,?)",
                 (run, video, cid, reason, retry),

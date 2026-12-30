@@ -42,11 +42,11 @@ form{padding:30px}form label{margin:20px 0 8px}form input,form button{width:100%
 .traffic strong{display:block;font-size:26px;font-weight:600;color:var(--ink);margin-top:5px;line-height:1.35}
 .traffic>div:nth-child(2) strong,.traffic>div:last-child strong{color:var(--green)}
 .hint{font-size:12px;color:var(--sub)}
-#origin{font:inherit;color:var(--ink);background:#0c131b;border:1px solid #334050;border-radius:8px;padding:9px 10px;cursor:pointer}
-#origin:focus-visible{outline:2px solid var(--green)}
+#origin,#device{font:inherit;color:var(--ink);background:#0c131b;border:1px solid #334050;border-radius:8px;padding:9px 10px;cursor:pointer}
+#origin:focus-visible,#device:focus-visible{outline:2px solid var(--green)}
 @media(min-width:971px){.record{grid-template-columns:minmax(0,1fr) 145px 100px minmax(160px,27%)}}
 @media(min-width:721px) and (max-width:970px){.record{grid-template-columns:minmax(0,1fr) 128px 86px 150px}.traffic strong{font-size:22px}.traffic{font-size:12px}}
-@media(max-width:720px){#tools #filter{flex:1 1 140px;min-width:0}.traffic{margin:14px 0 10px;font-size:12px}.traffic strong{font-size:23px}.origins{font-size:12px}#origin{max-width:40%}}
+@media(max-width:720px){#tools #filter{flex:1 1 140px;min-width:0}.traffic{margin:14px 0 10px;font-size:12px}.traffic strong{font-size:23px}.origins{font-size:12px}#origin,#device{max-width:40%}}
 
 #historyTools,.scan summary,.part{display:flex;align-items:center;gap:10px 18px;padding:13px 22px}
 #historyTools,.scan summary{flex-wrap:wrap;font-size:13px}
@@ -71,4 +71,20 @@ form{padding:30px}form label{margin:20px 0 8px}form input,form button{width:100%
  .part .decision{text-align:left}
  .part .decision small{display:inline;margin-left:8px}
  #historyTools label{flex:1}
+}
+
+.devices{margin-bottom:14px}
+.devices th button{padding:3px 9px;color:var(--green);font-size:inherit}
+.devices th button[data-device=tv]{color:#a9bfff}
+.devices .origins td:last-child{width:22%}
+#tools{flex-wrap:wrap}
+#tabs{flex-wrap:wrap}
+.request .method,.request .chips{overflow-wrap:anywhere}
+.request .method small{display:block}
+@media(max-width:720px){
+ .devices{margin-bottom:9px}
+ .devices th button{padding:4px}
+ .devices .origins td:last-child{white-space:pre-line}
+ #tabs button{padding-inline:2px}
+ #tools #filter{flex-basis:100%}
 }

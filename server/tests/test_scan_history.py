@@ -210,3 +210,33 @@ def test_upgrade_runs_once_even_with_recent_legacy_cursor(q, monkeypatch, tmp_pa
             db.execute("SELECT count(*) FROM watch_runs WHERE kind='daily' AND status='done'").fetchone()[0]
             == 1
         )
+
+
+@pytest.mark.parametrize("code", [-404, 404])
+def test_missing_video_skipped_on_first_scan_and_rediscovery(q, code):
+    calls = []
+
+    def missing(req):
+        if req.url.path.endswith("/pagelist"):
+            calls.append(req.url.path)
+            return httpx.Response(404) if code == 404 else httpx.Response(200, json={"code": code})
+        return feed(req)
+
+    with httpx.Client(transport=httpx.MockTransport(missing)) as http:
+        stats = watch.scan(http, q, UID, "test", NOW)
+        assert stats["unavailable"] == 1 and not stats["deferred"]
+        assert watch.scan(http, Queue(q.path), UID, "test", NOW + 60)["unavailable"] == 1
+    assert len(calls) == 1
+    with q.db() as db:
+        assert not db.execute("SELECT * FROM watch_pending").fetchall()
+        assert not db.execute("SELECT * FROM jobs").fetchall()
+        assert db.execute("SELECT unavailable FROM video_info").fetchone()[0]
+
+
+def test_previous_playurl_404_does_not_block_other_parts(q, monkeypatch):
+    job = q.submit(BV, "1", 60, gpu=True)["jobId"]
+    q.fail(job, "video_unavailable")
+    monkeypatch.setattr(watch, "community", lambda *args: {})
+    with httpx.Client(transport=httpx.MockTransport(feed)) as http:
+        stats = watch.scan(http, q, UID, "test", NOW)
+    assert stats["unavailable"] == 1 and stats["queued"] == 2 and not stats["deferred"]

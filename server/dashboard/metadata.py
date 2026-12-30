@@ -19,7 +19,7 @@ def update():
     todo = list(
         dict.fromkeys(
             j["video"]
-            for j in jobs
+            for j in jobs + data.get("requests", [])
             if re.fullmatch(r"BV[0-9a-zA-Z]{10}", j["video"])
             and j["video"] not in titles
             and not j.get("title")
@@ -44,13 +44,14 @@ def update():
                 if res.status_code in (403, 412, 429):
                     print("公开信息暂不可用，保留 BV 号")
                     break
-                value = res.raise_for_status().json()
+                value = {"code": -404} if res.status_code == 404 else res.raise_for_status().json()
                 if value.get("code") in (-352, -412, -799):
                     print("公开信息暂不可用，保留 BV 号")
                     break
                 item = value.get("data") or {}
-                if item.get("bvid") == video:
-                    titles[video] = [
+                if value.get("code") == -404 or item.get("bvid") == video:
+                    # 空列表只阻止标题补全重试，不改变业务库中的播放和广告状态。
+                    titles[video] = [] if value.get("code") == -404 else [
                         str(item["title"])[:150],
                         str(item["owner"]["name"])[:60],
                         str(item["owner"]["mid"]),

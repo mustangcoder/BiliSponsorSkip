@@ -169,3 +169,88 @@ def test_batch_result_found_after_resolve_counts_once(client, monkeypatch):
     assert result["status"] == "ready" and totals(q) == (1, 1)
     with q.db() as db:
         assert tuple(db.execute("SELECT origin,engine FROM jobs").fetchone()) == ("batch", "GPU")
+
+
+def test_bound_devices_share_one_task_and_keep_separate_requests(client, tmp_path, monkeypatch):
+    import hashlib
+    from threading import Barrier
+
+    from sponsor.mobile import create_mobile
+
+    binding = tmp_path / "device"
+    devices = {}
+    for device, key in (("phone", "c"), ("tv", "d")):
+        token = key * 64
+        path = binding if device == "phone" else tmp_path / "device-tv"
+        path.write_text(hashlib.sha256(token.encode()).hexdigest())
+        devices[device] = {
+            "Authorization": "Bearer " + token,
+            "X-BSS-Device": "tv" if device == "tv" else "",
+            "X-BSS-Playback-Device": "phone" if device == "tv" else "tv",
+        }
+
+    q = client.app.state.queue
+    client.headers.update(AUTH)
+    barrier = Barrier(2)
+
+    def resolve_together(*args):
+        barrier.wait(timeout=5)
+        return {}
+
+    monkeypatch.setattr(api, "community", resolve_together)
+    with TestClient(create_mobile(client, binding, "e" * 64, "f" * 64)) as gateway:
+        def play(device):
+            return gateway.post("/v1/jobs", headers=devices[device], json=BODY).json()["jobId"]
+
+        with ThreadPoolExecutor(2) as pool:
+            jobs = list(pool.map(play, devices))
+        assert jobs[0] == jobs[1]
+        job = jobs[0]
+        assert gateway.get("/v1/jobs/" + job, headers=devices["tv"]).status_code == 200
+        wrong = {**devices["phone"], "X-BSS-Device": "tv"}
+        assert gateway.post("/v1/jobs", headers=wrong, json=BODY).status_code == 403
+        q.publish(job, [(0, 60000, b"test")])
+        q.update(job, 60000, [], True)
+        assert play("tv") == play("phone") == job
+        assert totals(q) == (4, 2)
+    monkeypatch.setattr(collect, "DB", f"file:{q.path}?mode=ro")
+    monkeypatch.setattr(collect, "command", lambda *a: "")
+    monkeypatch.setattr(collect.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    snap = collect.snapshot()
+    rows = snap["requests"]
+    assert len(rows) == 4
+    assert [r["device"] for r in rows[:2]] == ["phone", "tv"]
+    assert {r["device"] for r in rows[2:]} == {"phone", "tv"}
+    assert sorted(r["outcome"] for r in rows) == ["created", "hit", "hit", "reused"]
+    creator = next(r["device"] for r in rows if r["outcome"] == "created")
+    assert all(r["creator"] == creator and r["status"] == "ready" for r in rows)
+    assert snap["jobs"][0]["creator"] == creator
+    assert job not in str(snap) and "c" * 64 not in str(snap) and "d" * 64 not in str(snap)
+    with Queue(q.path).db() as db:
+        assert db.execute("SELECT started FROM metric_epochs").fetchone()[0] == snap["deviceSince"]
+        assert db.execute("SELECT count(*) FROM playback_requests").fetchone()[0] == 4
+
+
+def test_device_request_outcomes_and_page(client, monkeypatch):
+    headers = {**AUTH, "X-BSS-Playback-Device": "tv"}
+    monkeypatch.setattr(api, "community", lambda *a: {"7": [{"startMs": 0, "endMs": 3000}]})
+    assert client.post("/v1/jobs", headers=headers, json={"videoId": BV, "page": 2}).status_code == 200
+
+    def fail(*args):
+        raise api.ScanError("private")
+
+    monkeypatch.setattr(api, "community", fail)
+    unknown = {**AUTH, "X-BSS-Playback-Device": "untrusted"}
+    assert client.post("/v1/jobs", headers=unknown, json=BODY).status_code == 503
+    q = client.app.state.queue
+    job = q.submit(BV, "7", 60, gpu=True)["jobId"]
+    assert client.post("/v1/jobs", headers=headers, json=BODY).json()["jobId"] == job
+    with q.db() as db:
+        assert [tuple(r) for r in db.execute(
+            "SELECT device,outcome,code,cid,page,job FROM playback_requests ORDER BY id"
+        )] == [
+            ("tv", "community", 200, "7", 2, None),
+            ("unknown", "error", 503, "7", None, None),
+            ("tv", "reused", 200, "7", None, job),
+        ]
+    assert totals(q) == (3, 0)

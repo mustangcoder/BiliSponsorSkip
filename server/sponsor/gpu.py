@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -13,7 +14,7 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from .detection import Utterance
-from .media import SourceError, audio
+from .media import SourceError, VideoUnavailable, audio
 
 log = logging.getLogger("uvicorn.error")
 
@@ -54,6 +55,16 @@ def upload(client, q, owner, folder):
         except (httpx.HTTPError, SourceError, ValueError, TypeError, KeyError) as exc:
             dest.unlink(missing_ok=True)
             with q.db(True) as db:
+                if isinstance(exc, VideoUnavailable):
+                    # 下载期间任务可能已经转给实时播放，不能覆盖接管后的状态。
+                    changed = db.execute(
+                        """UPDATE jobs SET status='failed',error='video_unavailable',updated=?
+                           WHERE id=? AND status='gpu_wait'""",
+                        (time.time(), jid),
+                    ).rowcount
+                    if changed:
+                        db.execute("UPDATE job_failures SET detail=? WHERE job=?", (exc.detail, jid))
+                    continue
                 if time.time() - row["created"] >= 86400:
                     db.execute(
                         "UPDATE jobs SET status='failed',error='media_failed',updated=? WHERE id=? AND status='gpu_wait'",
@@ -64,7 +75,11 @@ def upload(client, q, owner, folder):
                         "UPDATE jobs SET updated=? WHERE id=? AND status='gpu_wait'",
                         (time.time() + 1800, jid),
                     )
-            log.warning("批量音频下载失败 type=%s", type(exc).__name__)
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            log.warning(
+                "批量音频下载失败 type=%s http=%s video=%s cid=%s",
+                type(exc).__name__, status, row["video"], row["cid"],
+            )
             continue
         size += dest.stat().st_size
         if size > 1536 * 1024 * 1024:
@@ -224,12 +239,34 @@ def advance(client, q, owner):
                 db.execute("DELETE FROM gpu_batch WHERE id=?", (batch,))
 
 
+def cli_failure(exc):
+    # 命令参数、标准输出和错误输出可能包含凭证和私有地址，只取白名单字段。
+    if not isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        return "unknown", None, None
+    command = exc.cmd
+    op = "_".join(command[1:3]) if isinstance(command, (list, tuple)) else ""
+    if op not in ("datasets_create", "datasets_status", "kernels_push", "kernels_status", "kernels_output"):
+        op = "unknown"
+    output = f"{exc.stderr} {exc.stdout}"
+    status = re.search(
+        r"\b([45]\d{2})(?: (?:Client|Server) Error| - |: (?:Forbidden|Not Found|Unauthorized|Too Many Requests))",
+        output,
+    )
+    cause = re.search(
+        r"\b(SSLError|ConnectTimeout|ReadTimeout|TimeoutError|NameResolutionError|ConnectionError|PermissionError)\b",
+        output,
+    )
+    return op, status[1] if status else None, cause[1] if cause else None
+
+
 def run_gpu(q, stop, owner, scanning):
     # GPU 上传和轮询使用独立连接，不继承关注接口的 Cookie，也不占用扫描计时器。
     with httpx.Client(
         headers={"User-Agent": "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36"}, trust_env=False
     ) as client:
+        failures = 0
         while not stop.is_set():
+            delay = 60
             if not scanning.is_set():
                 try:
                     advance(client, q, owner)
@@ -242,5 +279,17 @@ def run_gpu(q, stop, owner, scanning):
                     ValueError,
                     httpx.HTTPError,
                 ) as exc:
-                    log.error("GPU 批次暂未完成 type=%s", type(exc).__name__)
-            stop.wait(60)
+                    if not failures:
+                        episode = secrets.token_hex(6)
+                    failures += 1
+                    delay = min(300, 60 * 2 ** min(failures - 1, 3))
+                    op, status, cause = cli_failure(exc)
+                    log.error(
+                        "GPU 批次暂未完成 type=%s op=%s http=%s exit=%s group=%s retry=%s cause=%s",
+                        type(exc).__name__, op, status, getattr(exc, "returncode", None), episode, delay, cause,
+                    )
+                else:
+                    if failures:
+                        log.info("GPU 轮询恢复 group=%s", episode)
+                        failures = 0
+            stop.wait(delay)

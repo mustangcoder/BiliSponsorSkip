@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .detection import Utterance, detect
 from .gpu import run_gpu
-from .media import SourceError, prepare, resolve
+from .media import SourceError, VideoUnavailable, prepare, resolve
 from .queue import GpuStart, Queue
 from .watch import ScanError, community, run_watcher
 
@@ -39,7 +39,7 @@ def analyze(state, job, lines, end, done):
     old = json.loads(job["segments"])
     window = [line for line in lines if line.end > watermark]
     scope = "完整分 P" if done and watermark <= 0 else "长视频局部，含回看上下文"
-    fresh = detect(state.http, window, state.key, state.model, scope)
+    fresh = detect(state.http, window, state.key, state.model, scope, getattr(state, "inferaft_key", ""))
     for ad in fresh:
         if not done and ad["endMs"] >= end - 2000:
             continue
@@ -103,6 +103,8 @@ def tick(state):
         log.error("任务失败 job=%s stage=%s type=%s http=%s", jid, stage, type(exc).__name__, status)
         # 只保留异常类型和 HTTP 状态，原始异常可能包含带签名 URL。
         detail = type(exc).__name__ + (f" · HTTP {status}" if status else "")
+        if isinstance(exc, VideoUnavailable):
+            detail = exc.detail
         q.fail(jid, str(exc) if isinstance(exc, SourceError) else stage + "_failed", detail=detail)
 
 
@@ -111,6 +113,9 @@ def create_app(*, schedule=True):
     worker_key = os.environ["WORKER_TOKEN"]
     asr_only = os.environ.get("ASR_ONLY") == "1"
     key = "" if asr_only else os.environ["DEEPSEEK_API_KEY"].strip()
+    inferaft_key = "" if asr_only else os.environ.get("INFERAFT_API_KEY", "").strip()
+    if inferaft_key and (inferaft_key in (key, app_key, worker_key) or not re.fullmatch(r"[!-~]+", inferaft_key)):
+        raise ValueError("Inferaft 密钥格式无效或与其他凭证重复")
     if (
         (not asr_only and not key)
         or not all(
@@ -182,6 +187,7 @@ def create_app(*, schedule=True):
     )
     state.asr_only = asr_only
     state.key = key
+    state.inferaft_key = inferaft_key
     state.model = os.environ.get("DEEPSEEK_MODEL", "deepseek-flash")
     # 两种模式不共享缓存，防止只转录任务被误判为无广告。
     db_path = os.environ.get("DB_PATH", "jobs.sqlite3")
@@ -207,19 +213,36 @@ def create_app(*, schedule=True):
         return {"jobs": jobs}
 
     @app.post("/v1/jobs", dependencies=auth(app_key))
-    def submit(req: RequestVideo):
+    def submit(req: RequestVideo, x_bss_playback_device: str = Header("")):
         if asr_only:
-            return resolve_job(req)
-        # 一次播放请求可能按 cid、解析分 P 后、并发入队时多次查库，只在入口计一次。
+            return resolve_job(req)[0]
+        # 每个通过鉴权和参数校验的 POST 只计一次。GET 轮询和批量扫描不经过此处。
         at = int(time.time())
-        hit = False
+        device = x_bss_playback_device if x_bss_playback_device in ("phone", "tv") else "unknown"
+        event = {
+            "device": device, "video": req.videoId, "cid": req.cid, "page": req.page,
+            "job": None, "outcome": "error", "code": 500,
+        }
         try:
-            result = resolve_job(req)
-            hit = result["status"] == "ready" and result.get("source") != "community"
+            result, created = resolve_job(req)
+            event.update(code=200, cid=result["cid"])
+            if result.get("source") == "community":
+                event["outcome"] = "community"
+            else:
+                event["job"] = result["jobId"]
+                if created:
+                    event["outcome"] = "created"
+                elif result["status"] == "ready":
+                    event["outcome"] = "hit"
+                else:
+                    event["outcome"] = "failed" if result["status"] == "failed" else "reused"
             return result
+        except HTTPException as exc:
+            event["code"] = exc.status_code
+            raise
         finally:
             try:
-                state.queue.record_playback(at, hit)
+                state.queue.record_playback(at, event["outcome"] == "hit", event=event)
             except sqlite3.Error:
                 log.exception("记录实时请求统计失败")
 
@@ -227,13 +250,17 @@ def create_app(*, schedule=True):
         if req.cid and req.page is None:
             cached = state.queue.cached(req.videoId, req.cid, playback=not asr_only)
             if cached:
-                return cached
+                return cached, False
+        if state.queue.unavailable(req.videoId, req.cid):
+            raise HTTPException(422, "video_unavailable")
         try:
             cid, duration = resolve(state.http, req.videoId, req.cid, req.page)
+            if not req.cid and state.queue.unavailable(req.videoId, cid):
+                raise HTTPException(422, "video_unavailable")
             if check_community and req.videoId.startswith("BV"):
                 cached = state.queue.cached(req.videoId, cid, playback=not asr_only)
                 if cached:
-                    return cached
+                    return cached, False
                 hits = community(state.http, req.videoId).get(cid, [])
                 if hits:
                     segments = []
@@ -255,11 +282,14 @@ def create_app(*, schedule=True):
                         "durationMs": length,
                         "processedMs": length,
                         "error": None,
-                    }
-            return state.queue.submit(req.videoId, cid, duration, playback=not asr_only)
+                    }, False
+            return state.queue.submit_with_creation(req.videoId, cid, duration, playback=not asr_only)
         except ScanError as exc:
             raise HTTPException(503, "community_unavailable") from exc
         except SourceError as exc:
+            if isinstance(exc, VideoUnavailable):
+                with state.queue.db(True) as db:
+                    state.queue.mark_unavailable(db, req.videoId)
             raise HTTPException(502 if str(exc) == "bilibili_error" else 422, str(exc)) from exc
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             log.warning("解析分 P 失败 type=%s", type(exc).__name__)

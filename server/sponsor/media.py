@@ -30,6 +30,12 @@ class SourceError(Exception):
     pass
 
 
+class VideoUnavailable(SourceError):
+    def __init__(self, path, code):
+        super().__init__("video_unavailable")
+        self.detail = ("分 P 接口" if path == "pagelist" else "播放接口") + "返回 " + code
+
+
 def _request(client, video, path, params):
     resp = client.get(
         "https://api.bilibili.com/x/player/" + path,
@@ -37,10 +43,14 @@ def _request(client, video, path, params):
         headers={"Referer": f"https://www.bilibili.com/video/{video}/"},
         timeout=12,
     )
+    if resp.status_code == 404:
+        raise VideoUnavailable(path, "HTTP 404")
     resp.raise_for_status()
     data = resp.json()
     if data.get("code") != 0:
         log.warning("B站请求失败 path=%s code=%s", path, data.get("code"))
+        if data.get("code") == -404:
+            raise VideoUnavailable(path, "-404")
         raise SourceError("bilibili_error")
     return data["data"]
 

@@ -112,7 +112,8 @@ def test_cache_survives_scan_without_external_calls_for_marked_page(tmp_path):
         assert r["queued"] == 0 and r["cached"] == 2
 
 
-def test_gpu_queue_isolated_and_replayed(tmp_path):
+@pytest.mark.parametrize("primary", ["", "primary"])
+def test_gpu_queue_isolated_and_replayed(tmp_path, primary):
     import json
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -181,8 +182,15 @@ def test_gpu_queue_isolated_and_replayed(tmp_path):
         assert calls.count(("kernels", "push")) == 1
         assert q.claim(NOW) is None
 
+        providers = []
+
         def llm(req):
+            providers.append(req.url.host)
+            if req.url.host == "inferaft.com":
+                assert req.headers["authorization"] == "Bearer primary"
+                return httpx.Response(429)
             assert req.url.host == "api.deepseek.com"
+            assert req.headers["authorization"] == "Bearer test"
             return httpx.Response(
                 200,
                 json={
@@ -193,7 +201,8 @@ def test_gpu_queue_isolated_and_replayed(tmp_path):
             )
 
         with httpx.Client(transport=httpx.MockTransport(llm)) as model:
-            tick(SimpleNamespace(queue=q, http=model, key="test", model="test"))
+            tick(SimpleNamespace(queue=q, http=model, key="test", model="test", inferaft_key=primary))
+        assert providers == (["inferaft.com"] if primary else []) + ["api.deepseek.com"]
         assert q.get(job)["segments"] == [{"category": "sponsor", "startMs": 5000, "endMs": 12000}]
         assert q.get(job)["status"] == "ready"
         assert q.prefix(job)[1] == []

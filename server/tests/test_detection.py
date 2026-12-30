@@ -81,3 +81,78 @@ def test_truncated_is_not_empty():
 def test_rejects_conflicting_results_and_suspicious_end():
     with pytest.raises(ValueError):
         call('{"ads":[{"first":1,"last":3,"endMs":123456}]}')
+
+
+def completion(content='{"ads":[]}', finish="stop"):
+    return httpx.Response(200, json={"choices": [{"finish_reason": finish, "message": {"content": content}}]})
+
+
+@pytest.mark.parametrize("content,count", [('{"ads":[]}', 0), ('{"ads":[{"first":1,"last":2}]}', 1)])
+def test_inferaft_success_never_calls_official(content, count):
+    def reply(req):
+        assert str(req.url) == "https://inferaft.com/v1/chat/completions"
+        assert req.headers["authorization"] == "Bearer primary"
+        data = json.loads(req.content)
+        assert data["model"] == "deepseek-v4.1-flash"
+        assert data["response_format"] == {"type": "json_object"}
+        assert "thinking" not in data
+        return completion(content)
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        assert len(detect(client, lines, "official", "test", inferaft_key="primary")) == count
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError("连接异常"),
+        httpx.ReadTimeout("读取超时"),
+        httpx.Response(307, headers={"Location": "https://example.org"}),
+        *[httpx.Response(code) for code in (401, 402, 429, 503)],
+        httpx.Response(200, text="bad gateway"),
+        httpx.Response(200, json={"error": {"message": "私密信息"}}),
+        httpx.Response(200, json={"choices": [None]}),
+        completion(""),
+        completion("私密信息"),
+        completion(finish="length"),
+        completion('{"ads":[{"first":0,"last":4}]}'),
+    ],
+)
+def test_inferaft_failure_switches_once(failure, caplog):
+    calls = []
+
+    def reply(req):
+        calls.append(req)
+        if len(calls) == 1:
+            assert req.url.host == "inferaft.com"
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        assert str(req.url) == "https://api.deepseek.com/chat/completions"
+        assert req.headers["authorization"] == "Bearer official"
+        data = json.loads(req.content)
+        assert data["model"] == "custom" and data["thinking"] == {"type": "disabled"}
+        assert data["messages"] == json.loads(calls[0].content)["messages"]
+        return completion('{"ads":[{"first":2,"last":3}]}')
+
+    with httpx.Client(transport=httpx.MockTransport(reply), follow_redirects=True) as client:
+        result = detect(client, lines, "official", "custom", inferaft_key="primary")
+    assert result == [{"startMs": 10000, "endMs": 20000, "category": "sponsor"}]
+    assert len(calls) == 2
+    assert "Inferaft" in caplog.text
+    assert all(secret not in caplog.text for secret in ("私密信息", "primary", "official", "剃须刀"))
+
+
+def test_both_unavailable_preserves_official_retries_and_next_window_resets():
+    hosts = []
+
+    def reply(req):
+        hosts.append(req.url.host)
+        return httpx.Response(503) if len(hosts) <= 4 else completion()
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            detect(client, lines, "official", "test", inferaft_key="primary")
+        assert hosts == ["inferaft.com"] + ["api.deepseek.com"] * 3
+        assert detect(client, lines, "official", "test", inferaft_key="primary") == []
+        assert hosts[-1] == "inferaft.com"
