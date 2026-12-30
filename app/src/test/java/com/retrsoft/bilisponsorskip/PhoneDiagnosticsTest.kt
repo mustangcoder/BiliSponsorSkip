@@ -3,11 +3,11 @@ package com.retrsoft.bilisponsorskip
 import android.app.Activity
 import android.content.Context
 import android.os.Looper
-import android.view.View
 import android.view.ViewGroup
-import android.widget.LinearLayout
-import android.widget.Switch
 import android.widget.TextView
+import androidx.preference.Preference
+import androidx.preference.PreferenceManager
+import androidx.preference.SwitchPreferenceCompat
 import java.time.Duration
 import org.junit.Assert.*
 import org.junit.Test
@@ -22,21 +22,12 @@ import org.robolectric.annotation.Config
 class PhoneDiagnosticsTest {
     private val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
     private val looper = shadowOf(Looper.getMainLooper())
-    private val title = TextView(activity).apply {
-        id = android.R.id.title
-        text = "空降助手 · AI 广告识别"
-    }
-    private val frame = LinearLayout(activity).apply {
-        id = android.R.id.widget_frame
-        visibility = View.GONE
-    }
-    private val row = LinearLayout(activity).apply {
-        addView(title, LinearLayout.LayoutParams(0, -2, 1f))
-        addView(frame, LinearLayout.LayoutParams(-2, -1))
-    }
 
-    @Test fun independentSwitchOnRightPersistsAndDoesNotLeakIntoRecycledRows() {
-        activity.setContentView(row, ViewGroup.LayoutParams(-1, -2))
+    private fun toggle(settings: AiSettings) = diagnosticPreference(
+        activity, SwitchPreferenceCompat::class.java.classLoader!!, settings,
+    ) as SwitchPreferenceCompat
+
+    @Test fun separateRowPersistsWithoutChangingAiOrPairing() {
         val prefs = activity.getSharedPreferences("bss_ai", Context.MODE_PRIVATE)
         prefs.edit().putBoolean("personal_enabled", true).putBoolean("enabled", true)
             .putString("url", "https://example.org").putString("token", "a".repeat(64))
@@ -47,30 +38,41 @@ class PhoneDiagnosticsTest {
         val toggles = mutableListOf<Boolean>()
         settings.changed = { fail("不能重置配对和识别任务") }
         settings.diagnosticsChanged = { toggles += it }
-        settings.bindDiagnostics(row, true)
-        settings.bindDiagnostics(row, true)
-        looper.idle()
-        val switch = frame.getChildAt(0) as Switch
-        assertEquals(1, frame.childCount)
-        assertEquals("诊断面板", switch.text.toString())
-        assertTrue(switch.isShown)
-        assertTrue(frame.left >= title.right && title.width > 0 && switch.width > 0)
-        assertFalse(switch.isChecked)
-        switch.performClick()
+        val screen = PreferenceManager(activity).createPreferenceScreen(activity)
+        val ai = Preference(activity).apply { title = "空降助手 · AI 广告识别"; order = 1 }
+        val panel = toggle(settings)
+        screen.addPreference(panel)
+        screen.addPreference(ai)
+        assertSame(ai, screen.getPreference(0))
+        assertSame(panel, screen.getPreference(1))
+        assertEquals("空降助手 · 诊断面板", panel.title)
+        assertFalse(panel.isPersistent)
+        assertFalse(panel.isChecked)
+        panel.performClick()
+        assertTrue(panel.isChecked)
         assertEquals(listOf(true), toggles)
         assertTrue(AiSettings(activity).diagnosticsEnabled)
         assertEquals(before, AiSettings(activity).config)
         assertEquals("b".repeat(64), prefs.getString("device_token", null))
-        settings.bindDiagnostics(row, false)
-        assertEquals(View.GONE, frame.visibility)
-        assertEquals(0, frame.childCount)
-        settings.bindDiagnostics(row, true)
-        val rebound = frame.getChildAt(0) as Switch
+        screen.removePreference(panel)
+        val rebound = toggle(AiSettings(activity))
+        screen.addPreference(rebound)
         assertTrue(rebound.isChecked)
         rebound.performClick()
         assertFalse(AiSettings(activity).diagnosticsEnabled)
-        assertEquals(listOf(true, false), toggles)
-        assertTrue(settings.config.active)
+        assertTrue(AiSettings(activity).config.active)
+    }
+
+    @Test fun existingPreferenceSurvivesUpgradeAndDoesNotEnableAi() {
+        activity.getSharedPreferences("bss_ai", Context.MODE_PRIVATE).edit()
+            .putBoolean("show_diagnostics", true).apply()
+        val settings = AiSettings(activity)
+        val panel = toggle(settings)
+        assertTrue(panel.isChecked)
+        assertFalse(settings.config.active)
+        assertTrue(panel.callChangeListener(false))
+        assertFalse(AiSettings(activity).diagnosticsEnabled)
+        assertFalse(AiSettings(activity).config.active)
     }
 
     @Test fun overlayOnlyReadsWhileEnabledAndForeground() {

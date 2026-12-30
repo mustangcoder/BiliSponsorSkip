@@ -44,8 +44,6 @@ internal class BiliSettingsEntryInjector(
     private val classLoader: ClassLoader,
 ) {
     fun install() {
-        runCatching { installDiagnosticSwitch() }
-            .onFailure { Log.e("无法挂载诊断开关，使用 AI 设置内的开关", it) }
         val fragmentClass = Class.forName(PREFERENCES_FRAGMENT_CLASS, false, classLoader)
         XposedHelpers.findAndHookMethod(
             fragmentClass,
@@ -67,21 +65,6 @@ internal class BiliSettingsEntryInjector(
         )
     }
 
-    private fun installDiagnosticSwitch() {
-        val type = Class.forName(PREFERENCE_CLASS, false, classLoader)
-        val bind = type.declaredMethods.single { it.name == "onBindViewHolder" && it.parameterCount == 1 }
-        XposedBridge.hookMethod(bind, object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                if (param.hasThrowable() || param.thisObject.javaClass != type) return
-                runCatching {
-                    val row = XposedHelpers.getObjectField(param.args[0], "itemView") as? View ?: return
-                    val key = XposedHelpers.callMethod(param.thisObject, "getKey")
-                    settings.ai.bindDiagnostics(row, key == AI_ENTRY_KEY)
-                }.onFailure { Log.e("绑定 AI 诊断开关失败", it) }
-            }
-        })
-    }
-
     private fun injectEntry(fragment: Any) {
         val screen = XposedHelpers.callMethod(fragment, "getPreferenceScreen") ?: return
         if (XposedHelpers.callMethod(screen, "findPreference", ENTRY_KEY) != null) return
@@ -94,16 +77,30 @@ internal class BiliSettingsEntryInjector(
         normalizeRootOrder(screen)
         XposedHelpers.callMethod(preference, "setOrder", 0)
         runCatching { XposedHelpers.callMethod(preference, "setIconSpaceReserved", false) }
-        installClickListener(preferenceClass, preference) { openSettings(activity) }
+        installPreferenceListener(preference, "setOnPreferenceClickListener") { openSettings(activity) }
         val added = XposedHelpers.callMethod(screen, "addPreference", preference) as? Boolean ?: false
         val ai = preferenceClass.getConstructor(Context::class.java).newInstance(activity)
         XposedHelpers.callMethod(ai, "setKey", AI_ENTRY_KEY)
         XposedHelpers.callMethod(ai, "setTitle", "空降助手 · AI 广告识别")
-        XposedHelpers.callMethod(ai, "setSummary", "点此配置 AI 识别")
+        XposedHelpers.callMethod(ai, "setSummary", "设置 AI 广告识别服务")
         runCatching { XposedHelpers.callMethod(ai, "setSingleLineTitle", false) }
         XposedHelpers.callMethod(ai, "setOrder", 1)
         runCatching { XposedHelpers.callMethod(ai, "setIconSpaceReserved", false) }
-        installClickListener(preferenceClass, ai) { settings.ai.show(activity) }
+        val diagnosticsAdded = runCatching {
+            val context = XposedHelpers.callMethod(screen, "getContext") as? Context ?: activity
+            val toggle = diagnosticPreference(context, classLoader, settings.ai)
+            if (XposedHelpers.callMethod(toggle, "getWidgetLayoutResource") == 0) {
+                val layout = context.resources.getIdentifier(
+                    "preference_widget_switch_compat", "layout", context.packageName,
+                )
+                check(layout != 0) { "宿主无可用开关布局" }
+                XposedHelpers.callMethod(toggle, "setWidgetLayoutResource", layout)
+            }
+            XposedHelpers.callMethod(screen, "addPreference", toggle) == true
+        }.onFailure { Log.e("无法添加诊断面板设置，保留弹窗入口", it) }.getOrDefault(false)
+        installPreferenceListener(ai, "setOnPreferenceClickListener") {
+            settings.ai.show(activity, includeDiagnostics = !diagnosticsAdded)
+        }
         XposedHelpers.callMethod(screen, "addPreference", ai)
         val firstKey = runCatching {
             val first = XposedHelpers.callMethod(screen, "getPreference", 0)
@@ -116,29 +113,8 @@ internal class BiliSettingsEntryInjector(
         val count = XposedHelpers.callMethod(screen, "getPreferenceCount") as? Int ?: return
         val existing = List(count) { index -> XposedHelpers.callMethod(screen, "getPreference", index) }
         existing.forEachIndexed { index, preference ->
-            XposedHelpers.callMethod(preference, "setOrder", index + 2)
+            XposedHelpers.callMethod(preference, "setOrder", index + 3)
         }
-    }
-
-    private fun installClickListener(preferenceClass: Class<*>, preference: Any, onClick: () -> Unit) {
-        val setter = preferenceClass.methods.firstOrNull { method ->
-            method.name == "setOnPreferenceClickListener" &&
-                method.parameterTypes.size == 1 && method.parameterTypes[0].isInterface
-        } ?: error("Preference click listener setter not found")
-        val listenerType = setter.parameterTypes[0]
-        val listener = Proxy.newProxyInstance(classLoader, arrayOf(listenerType)) { proxy, method, args ->
-            when {
-                method.name == "toString" -> "BiliSponsorSkipSettingsEntry"
-                method.name == "hashCode" -> System.identityHashCode(proxy)
-                method.name == "equals" -> proxy === args?.firstOrNull()
-                method.returnType == Boolean::class.javaPrimitiveType -> {
-                    onClick()
-                    true
-                }
-                else -> null
-            }
-        }
-        setter.invokeUnwrapped(preference, listener)
     }
 
     private fun openSettings(activity: Activity) {
@@ -192,6 +168,44 @@ internal class BiliSettingsEntryInjector(
         const val ENTRY_TITLE = "哔哩空降助手"
         const val ENTRY_SUMMARY = "SponsorBlock 片段跳过、提交与投票设置"
     }
+}
+
+// 复用宿主的原生设置行和开关样式，不在其他偏好的 ViewHolder 中插入控件。
+internal fun diagnosticPreference(context: Context, loader: ClassLoader, settings: AiSettings): Any {
+    val type = Class.forName("androidx.preference.SwitchPreferenceCompat", false, loader)
+    val toggle = type.getConstructor(Context::class.java).newInstance(context)
+    type.getMethod("setKey", String::class.java).invoke(toggle, "bilisponsorskip_diagnostics")
+    type.getMethod("setPersistent", Boolean::class.javaPrimitiveType).invoke(toggle, false)
+    type.getMethod("setTitle", CharSequence::class.java).invoke(toggle, "空降助手 · 诊断面板")
+    type.getMethod("setSummary", CharSequence::class.java).invoke(toggle, "在播放页显示识别进度和失败原因")
+    type.getMethod("setOrder", Int::class.javaPrimitiveType).invoke(toggle, 2)
+    type.getMethod("setIconSpaceReserved", Boolean::class.javaPrimitiveType).invoke(toggle, false)
+    type.getMethod("setDefaultValue", Any::class.java).invoke(toggle, settings.diagnosticsEnabled)
+    type.getMethod("setChecked", Boolean::class.javaPrimitiveType).invoke(toggle, settings.diagnosticsEnabled)
+    installPreferenceListener(toggle, "setOnPreferenceChangeListener") { value ->
+        settings.diagnosticsEnabled = value as Boolean
+    }
+    return toggle
+}
+
+private fun installPreferenceListener(preference: Any, setterName: String, action: (Any?) -> Unit) {
+    val setter = preference.javaClass.methods.single {
+        it.name == setterName && it.parameterCount == 1 && it.parameterTypes[0].isInterface
+    }
+    val listenerType = setter.parameterTypes[0]
+    val listener = Proxy.newProxyInstance(listenerType.classLoader, arrayOf(listenerType)) { proxy, method, args ->
+        when {
+            method.name == "toString" -> "BiliSponsorSkipSettingsEntry"
+            method.name == "hashCode" -> System.identityHashCode(proxy)
+            method.name == "equals" -> proxy === args?.firstOrNull()
+            method.returnType == Boolean::class.javaPrimitiveType -> {
+                action(args?.getOrNull(1))
+                true
+            }
+            else -> null
+        }
+    }
+    setter.invokeUnwrapped(preference, listener)
 }
 
 private class EmbeddedSettingsDialog(
