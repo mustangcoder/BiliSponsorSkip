@@ -178,12 +178,12 @@ function render(){
  const scans=data.scans.filter(x=>within(x.at,limits)),errors=data.events.filter(x=>within(x.at,limits));
  const scanFailures=scans.filter(r=>r.status==='failed').map(r=>({at:r.at,stage:'关注扫描失败',reason:r.error}));
  const failures=(data.failures||[]).filter(x=>within(x.at,limits));
- const pending=data.jobs.filter(j=>!['ready','failed','transcribed'].includes(j.status));
+ const pending=data.jobs.filter(activeJob);
  const ok=data.services.api&&data.services.phone;
  const stale=data.now-data.at>150,logs=data.logsAvailable!==false;
  $('#live').textContent=stale?'数据延迟':ok?'服务在线':'服务异常';
  $('#live').className=ok&&!stale?'tag':'tag amber';
- $('#clock').textContent='快照 '+local(data.at).slice(6);
+ $('#clock').textContent='概览 '+local(data.at).slice(6);
  $('#warning').hidden=!stale&&ok&&logs;
  $('#warning').textContent=stale?'采集延迟，最近一次成功采集于 '+local(data.at):!ok?'协调器或配对入口未运行，请检查服务。':'系统日志暂不可用，运行事件和节点领取量不完整。扫描、任务和请求统计正常。';
  $('#range').textContent=local(start)+' — '+local(end)+'  ·  北京时间';
@@ -301,16 +301,64 @@ for(const el of [$('#device'),$('#origin'),$('#filter'),$('#ads'),$('#long')])el
 $('#scanDay').onchange=()=>{if(data)loadArchive()};
 $('#resetDay').onclick=()=>{$('#scanDay').value='';archived=null;page=1;if(data)render()};
 $('#logout').onclick=async()=>{const r=await fetch('/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(r.ok)location.replace('/')};
+let progress=null,checking=false,signature='',delayed=false;
+const activeJob=j=>!['ready','failed','transcribed'].includes(j.status);
+function mergeProgress(){
+ if(!data||!progress||progress.taskAt<=(data.taskAt||data.at*1000))return;
+ // 进度流含全部在途任务和近五分钟的终态。同一任务只保留最新版本。
+ const live=new Map(progress.jobs.map(j=>[j.ref,j]));
+ const history=data.jobs.filter(j=>!activeJob(j)&&!live.has(j.ref));
+ data.jobs=[...progress.jobs,...history].sort((a,b)=>b.updated-a.updated);
+ for(const req of data.requests||[]){
+  const job=live.get(req.ref);
+  if(job){req.status=job.status;req.error=job.error}
+ }
+ data.now=Math.max(data.now,progress.now);
+ if(!data.jobs.some(j=>j.status==='gpu_running'))data.gpu=null;
+}
+function progressClock(){
+ const t=Math.floor(Math.max(data?.taskAt||0,progress?.taskAt||0)/1000);
+ $('#taskClock').textContent=delayed?'进度刷新延迟 · 暂用最近数据':
+  t?'任务进度更新于 '+stamp(t).slice(6)+' · 每 2 秒检查':'正在获取任务进度';
+ $('#taskClock').classList.toggle('amber',delayed);
+}
+async function checkProgress(){
+ if(checking||document.hidden||!data)return;
+ checking=true;
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),5000);
+ try{
+  const r=await fetch('/api/progress',{cache:'no-store',signal:ctl.signal});
+  if(r.status===401){location.replace('/');return}
+  if(!r.ok)throw Error();
+  const next=await r.json();
+  if(!Array.isArray(next.jobs)||!Number.isFinite(next.taskAt)||!Number.isFinite(next.now))throw Error();
+  if(progress&&next.taskAt<progress.taskAt)return;
+  delayed=false;
+  progress=next;
+  const mark=JSON.stringify(next.jobs);
+  if(next.taskAt>(data.taskAt||data.at*1000)&&signature!==mark){
+   mergeProgress();render();signature=mark;
+  }
+ }catch{delayed=true}
+ finally{clearTimeout(timer);checking=false;progressClock()}
+}
 async function refresh(){
  if(fetching)return;fetching=true;$('#refresh').disabled=true;
  try{
   const r=await fetch('/api/overview',{cache:'no-store'});
   if(r.status===401){location.replace('/');return;}
-  if(!r.ok)throw Error();data=await r.json();render();
+  if(!r.ok)throw Error();
+  data=await r.json();
+  signature='';
+  mergeProgress();render();progressClock();checkProgress();
  }catch{
   $('#warning').hidden=false;$('#warning').textContent='数据刷新失败，当前显示的可能是上次结果，请稍后重试。';
   $('#live').textContent='连接中断';$('#live').className='tag amber';
  }finally{fetching=false;$('#refresh').disabled=false}
 }
-$('#refresh').onclick=refresh;setInterval(refresh,60000);refresh();
+$('#refresh').onclick=refresh;
+setInterval(()=>{if(!document.hidden)refresh()},60000);
+setInterval(checkProgress,2000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){checkProgress();refresh()}});
+refresh();
 window.matchMedia('(max-width:720px)').addEventListener('change',()=>{if(data)render()});

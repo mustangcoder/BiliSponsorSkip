@@ -6,8 +6,10 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 DB = "file:/var/lib/bss-asr/jobs?mode=ro"
@@ -176,6 +178,39 @@ def archive_scans(db, cutoff, directory):
         temp.replace(target)
 
 
+def read_jobs(db, since=None):
+    jobs = []
+    for row in db.execute(
+        """SELECT j.id,j.video,j.cid,j.duration,j.status,j.created,j.updated,j.processed,j.segments,j.error,
+                    j.origin,j.engine AS source,c.device AS creator,v.title,v.author,v.mid,v.published,v.unavailable
+             FROM jobs j LEFT JOIN video_info v ON v.video=j.video
+             LEFT JOIN playback_requests c ON c.job=j.id AND c.outcome='created'
+             WHERE ? IS NULL OR j.status NOT IN ('ready','failed','transcribed') OR j.updated>=?
+             ORDER BY j.updated DESC""",
+        (since, since),
+    ):
+        j = dict(row)
+        jid = j.pop("id")
+        j["ref"] = hashlib.sha256(jid.encode()).hexdigest()[:12]
+        j["ads"] = [
+            [s["startMs"], s["endMs"]] for s in json.loads(j.pop("segments")) if s["category"] == "sponsor"
+        ]
+        j["updated"] = int(j["updated"])
+        jobs.append(j)
+    return jobs
+
+
+def progress(db_uri=DB):
+    # 仅查询任务和展示字段。最近结束的任务覆盖两次完整快照之间的状态变化。
+    with closing(sqlite3.connect(db_uri, uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        at = time.time_ns() // 1_000_000
+        jobs = read_jobs(db, at // 1000 - 300)
+        return {"taskAt": at, "jobs": jobs}
+
+
 def snapshot(archive=None):
     now = int(time.time())
     try:
@@ -200,6 +235,7 @@ def snapshot(archive=None):
     db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
     # 统计与任务读取同一快照，滚动区间由浏览器按请求秒数截取。
+    task_at = time.time_ns() // 1_000_000
     tracking_since = db.execute("SELECT MIN(at) FROM playback_counts").fetchone()[0]
     playback = [
         list(row)
@@ -212,7 +248,7 @@ def snapshot(archive=None):
     requests = [
         dict(row)
         for row in db.execute(
-            """SELECT r.at,r.device,r.video,r.cid,r.page,r.outcome,r.code,
+            """SELECT r.at,r.device,r.video,r.cid,r.page,r.outcome,r.code,r.job,
                       COALESCE(j.status, CASE WHEN f.job IS NOT NULL THEN 'failed' END) AS status,
                       COALESCE(j.origin,f.origin) AS origin, c.device AS creator,
                       COALESCE(j.error,f.error) AS error, v.title,v.author,v.mid,v.published,v.unavailable
@@ -225,6 +261,9 @@ def snapshot(archive=None):
             (now - 8 * 86400,),
         )
     ]
+    for request in requests:
+        jid = request.pop("job")
+        request["ref"] = hashlib.sha256(jid.encode()).hexdigest()[:12] if jid else None
     cutoff = (now + 28800) // 86400 * 86400 - 28800 - 8 * 86400
     scans = scan_history(db, cutoff, now + 1)
     if archive is not None:
@@ -240,20 +279,7 @@ def snapshot(archive=None):
         LEFT JOIN video_info v ON v.video=f.video ORDER BY f.failed DESC
     """)
     ]
-    jobs = []
-    for row in db.execute("""SELECT j.id,j.video,j.cid,j.duration,j.status,j.created,j.updated,j.processed,j.segments,j.error,
-                    j.origin,j.engine AS source,c.device AS creator,v.title,v.author,v.mid,v.published,v.unavailable
-             FROM jobs j LEFT JOIN video_info v ON v.video=j.video
-             LEFT JOIN playback_requests c ON c.job=j.id AND c.outcome='created'
-             ORDER BY j.updated DESC"""):
-        j = dict(row)
-        jid = j.pop("id")
-        j["ref"] = hashlib.sha256(jid.encode()).hexdigest()[:12]
-        j["ads"] = [
-            [s["startMs"], s["endMs"]] for s in json.loads(j.pop("segments")) if s["category"] == "sponsor"
-        ]
-        j["updated"] = int(j["updated"])
-        jobs.append(j)
+    jobs = read_jobs(db)
     pending = db.execute("select count(*) from watch_pending").fetchone()[0]
     cursor = db.execute("select max(scanned) from watch_state").fetchone()[0]
     batch = db.execute("SELECT id,stage,json_array_length(jobs) AS n FROM gpu_batch LIMIT 1").fetchone()
@@ -280,6 +306,7 @@ def snapshot(archive=None):
         lengths[key] += ms
     return {
         "at": now,
+        "taskAt": task_at,
         "jobs": jobs,
         "trackingSince": tracking_since,
         "playback": playback,
@@ -299,9 +326,28 @@ def snapshot(archive=None):
     }
 
 
-if __name__ == "__main__":
-    snap = snapshot(archive=TARGET)
-    temp = TARGET / "snapshot.tmp"
+def publish(target, name, snap):
+    temp = target / (name + ".tmp")
     temp.write_text(json.dumps(snap, ensure_ascii=False, separators=(",", ":")))
     temp.chmod(0o640)
-    temp.replace(TARGET / "snapshot.json")
+    temp.replace(target / (name + ".json"))
+
+
+def stream_progress():
+    previous = None
+    last_write = 0
+    while True:
+        snap = progress("file:/run/bss-progress-db/jobs?mode=ro")
+        # 空闲时只保留心跳，避免重复落盘。读取失败时由 systemd 重启。
+        if snap["jobs"] != previous or time.monotonic() - last_write >= 6:
+            publish(Path("/run/bss-progress"), "progress", snap)
+            previous = snap["jobs"]
+            last_write = time.monotonic()
+        time.sleep(1.5)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--progress"]:
+        stream_progress()
+    else:
+        publish(TARGET, "snapshot", snapshot(archive=TARGET))

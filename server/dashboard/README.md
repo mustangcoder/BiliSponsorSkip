@@ -3,10 +3,12 @@
 独立只读服务。网页分发代码为 `board.py` 和同目录静态文件，登录使用独立的 admin 账号、scrypt 密码摘要和 12 小时的服务端会话。证书和密码不随仓库分发。应用重启后需要重新登录。
 
 - `bss-metrics.timer` 每轮采集完成后等待约 45 秒，`collect.py` 通过只读 SQLite 连接和近八天系统日志生成 `/var/lib/bss-metrics/snapshot.json`。只导出任务标识摘要、实时请求明细、视频信息、时间、分片计数、故障类型和广告区间，不输出转录原文。启用中的 Kaggle 批次才需要访问协调器已有的 Kaggle CLI。
+- `bss-progress.service` 每 1.5 秒以 SQLite 只读模式采集全部在途任务和最近 5 分钟结束的任务。数据变化时立即原子替换 `/run/bss-progress/progress.json`，空闲时约每 6 秒更新一次。服务运行在独立网络命名空间，不读转录内容，不调用 Kaggle 或大模型。单元使用协调器的动态用户以便 SQLite 维护 WAL 共享内存，部署时核对 `BindPaths` 与服务器的状态目录。
+- 登录后的前台页面每 2 秒请求 `/api/progress`。同一任务以任务号摘要匹配，较旧的快照不能覆盖较新的进度。进度超过 12 秒未更新或请求失败时显示延迟提示，完整快照仍可使用。进度百分比是已分析时长除以总时长，与客户端口径相同。批量任务的 Kaggle 外部状态、请求总数等仍跟随完整快照刷新。
 - `bss-metadata.timer` 在独立动态用户下运行 `metadata.py`，优先检查最近的播放请求，只对缺标题或作者的视频调用公开接口。单条失败延后 15 分钟，优先处理未尝试的条目。连续两次受限时暂停 10 分钟，HTTP 429 遵循 Retry-After 秒数且至少等待 5 分钟。待重试状态保存在同目录的 metadata-retry.json。标题数据位于 `/var/lib/bss-metadata/titles.json`，授权的看板进程只读。
-- `bss-board.service` 使用 443 端口。网页进程只使用上述两份数据，不持有业务凭证。服务目录为 `/opt/bss-board`，环境文件位于权限为 700 的 private 目录。board.env 存 BOARD_HOST，peers.env 存 PEER_COLO、PEER_RACK、PEER_ALT 观测地址，以及与协调器一致的 WATCH_KAGGLE_OWNER 用户名。请在部署机的 private/peers.env 中设置，缺少该项时看板无法查询已提交批次的实时状态。节点迁移后需更新对应地址。
+- `bss-board.service` 使用 443 端口。网页进程只读取采集结果和标题缓存，不持有业务凭证。服务目录为 `/opt/bss-board`，环境文件位于权限为 700 的 private 目录。board.env 存 BOARD_HOST，peers.env 存 PEER_COLO、PEER_RACK、PEER_ALT 观测地址，以及与协调器一致的 WATCH_KAGGLE_OWNER 用户名。请在部署机的 private/peers.env 中设置，缺少该项时看板无法查询已提交批次的实时状态。节点迁移后需更新对应地址。
 - `bss-board-cert.timer` 每天两次检查 IP 证书。独立 Certbot 环境位于 certenv，验证需要临时使用 80 端口。更新成功后 renew.sh 只重启看板。
-- 查看单元状态可运行 `systemctl status bss-board bss-metrics.timer bss-metadata.timer bss-board-cert.timer`。如需更换密码，将随机盐和 scrypt 摘要按十六进制以一个冒号分隔保存至 private/login，使用 N=16384、r=8、p=1、dklen=64。仅 root 可读。然后重启 bss-board，使现有会话失效。
+- 查看单元状态可运行 `systemctl status bss-board bss-progress bss-metrics.timer bss-metadata.timer bss-board-cert.timer`。如需更换密码，将随机盐和 scrypt 摘要按十六进制以一个冒号分隔保存至 private/login，使用 N=16384、r=8、p=1、dklen=64。仅 root 可读。然后重启 bss-board，使现有会话失效。
 
 ## 指标口径
 

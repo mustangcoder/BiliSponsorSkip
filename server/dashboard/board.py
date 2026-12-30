@@ -17,6 +17,7 @@ from starlette.routing import Route
 
 BASE = Path(__file__).resolve().parent
 DATA = Path("/var/lib/bss-metrics/snapshot.json")
+PROGRESS = Path("/run/bss-progress/progress.json")
 TITLES = Path("/run/board-titles/titles.json")
 COOKIE = "__Host-bss"
 HOST = os.environ["BOARD_HOST"]
@@ -85,6 +86,35 @@ async def logout(request):
     return response
 
 
+def enrich(jobs):
+    try:
+        titles = json.loads(TITLES.read_text())
+    except (ValueError, OSError):
+        titles = {}
+    for job in jobs:
+        cached = titles.get(job["video"]) or []
+        for index, field in enumerate(("title", "author", "mid", "published")):
+            if not job.get(field) and len(cached) > index:
+                job[field] = cached[index]
+        job["title"] = job.get("title") or ""
+        job["author"] = job.get("author") or ""
+
+
+async def progress(request):
+    if not signed_in(request):
+        return Response(status_code=401)
+    try:
+        current = json.loads(PROGRESS.read_text())
+        current["now"] = time.time()
+        if not 0 <= current["now"] - current["taskAt"] / 1000 <= 12:
+            return Response(status_code=503)
+        if current["jobs"]:
+            enrich(current["jobs"])
+    except (ValueError, OSError, KeyError, TypeError):
+        return Response(status_code=503)
+    return JSONResponse(current)
+
+
 async def snapshot(request):
     if not signed_in(request):
         return Response(status_code=401)
@@ -92,17 +122,7 @@ async def snapshot(request):
         snap = json.loads(DATA.read_text())
     except (ValueError, OSError):
         return Response(status_code=503)
-    try:
-        titles = json.loads(TITLES.read_text())
-    except (ValueError, OSError):
-        titles = {}
-    for job in snap["jobs"] + snap.get("requests", []):
-        cached = titles.get(job["video"]) or []
-        for index, field in enumerate(("title", "author", "mid", "published")):
-            if not job.get(field) and len(cached) > index:
-                job[field] = cached[index]
-        job["title"] = job.get("title") or ""
-        job["author"] = job.get("author") or ""
+    enrich(snap["jobs"] + snap.get("requests", []))
     snap["now"] = int(time.time())
     return JSONResponse(snap)
 
@@ -124,6 +144,7 @@ app = Starlette(
         Route("/", home),
         Route("/assets/{name}", asset),
         Route("/api/overview", snapshot),
+        Route("/api/progress", progress),
         Route("/api/scans/{day}", archived_scans),
         Route("/login", login, methods=["POST"]),
         Route("/logout", logout, methods=["POST"]),

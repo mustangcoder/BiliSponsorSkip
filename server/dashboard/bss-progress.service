@@ -1,0 +1,30 @@
+[Unit]
+Description=BiliSponsorSkip current task progress
+After=bss-api.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=bss-api
+Group=bss-view
+RuntimeDirectory=bss-progress
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/bss-board
+UMask=0027
+BindPaths=/var/lib/private/bss-asr:/run/bss-progress-db
+InaccessiblePaths=/opt/bili-sponsor-asr/private /opt/bss-board/private -/run/bss-progress-db/bili.session -/run/bss-progress-db/.kaggle -/run/bss-progress-db/jobs.asr.sqlite3
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=100M
+ExecStart=/usr/bin/python3 -B collect.py --progress
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
