@@ -3,11 +3,16 @@
 import json
 import logging
 import time
+from threading import BoundedSemaphore
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 log = logging.getLogger("uvicorn.error")
+
+# 单协调进程使用一个免费工作区，所有密钥、实时和批量请求共用两个名额。
+ANALYSIS_CONCURRENCY = 2
+_INFERAFT_SLOTS = BoundedSemaphore(ANALYSIS_CONCURRENCY)
 
 
 class Utterance(BaseModel):
@@ -94,13 +99,14 @@ def detect(
     }
     if inferaft_key:
         try:
-            content = _completion(
-                client,
-                "https://inferaft.com/v1/chat/completions",
-                inferaft_key,
-                {**payload, "model": "deepseek-v4.1-flash"},
-                timeout=httpx.Timeout(20, connect=5),
-            )
+            with _INFERAFT_SLOTS:
+                content = _completion(
+                    client,
+                    "https://inferaft.com/v1/chat/completions",
+                    inferaft_key,
+                    {**payload, "model": "deepseek-v4.1-flash"},
+                    timeout=httpx.Timeout(20, connect=5),
+                )
             result = _segments(content, lines)
         except (httpx.HTTPError, ValueError) as exc:
             # 只记录分类，不把响应原文、转录或密钥写入日志。

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .media import MAX_SECONDS, SourceError, VideoUnavailable, pages
+from .queue import save_info
 
 log = logging.getLogger("uvicorn.error")
 PRIMARY = ("bsb.prts.cc", "bsb.mugendaimewtype.com")
@@ -161,19 +162,6 @@ def community(client, video):
         except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError) as exc:
             log.warning("社区查询异常 host=%s type=%s", server, type(exc).__name__)
     raise ScanError("社区状态未知")
-
-
-def save_info(db, records):
-    """仅保存视频公开信息，缺失的字段不能覆盖已有值。"""
-    db.executemany(
-        """
-        INSERT INTO video_info(video,title,author,mid,published) VALUES(?,?,?,?,?)
-        ON CONFLICT(video) DO UPDATE SET
-            title=coalesce(excluded.title,title), author=coalesce(excluded.author,author),
-            mid=coalesce(excluded.mid,mid), published=coalesce(excluded.published,published)
-    """,
-        records,
-    )
 
 
 def _process(client, q, run, uid, video, retry):

@@ -122,3 +122,22 @@ def test_tv_enrollment_is_opt_in_and_separate_from_phone(tmp_path):
             assert api.post("/v1/pair", headers={**tv_pair, "Authorization": "Bearer " + "e" * 64}).status_code == 403
     assert phone_path.read_text() == hashlib.sha256(token.encode()).hexdigest()
     assert (tmp_path / "device-tv").read_text() == hashlib.sha256(("c" * 64).encode()).hexdigest()
+
+
+def test_forward_only_public_video_info(tmp_path):
+    import json
+
+    info = {**body, "title": "旅行", "author": "作者", "mid": "86"}
+    def reply(req):
+        assert json.loads(req.content) == info
+        assert req.headers["x-bss-playback-device"] == "tv"
+        assert "x-enrollment" not in req.headers
+        return httpx.Response(200, json={"status": "ready"})
+
+    path = tmp_path / "device"
+    path.with_name("device-tv").write_text(hashlib.sha256(token.encode()).hexdigest())
+    headers = {**auth, "X-BSS-Device": "tv"}
+    upstream = httpx.Client(transport=httpx.MockTransport(reply), base_url="https://localhost")
+    with TestClient(create_mobile(upstream, path, "a" * 64, "b" * 64)) as api:
+        assert api.post("/v1/jobs", headers=headers, json=info).status_code == 200
+        assert api.post("/v1/jobs", headers=headers, json={**info, "cookie": "private"}).status_code == 422

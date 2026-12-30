@@ -1,5 +1,6 @@
 """协调服务只启动一个进程。下载、转录、模型请求都不在播放器请求中等待。"""
 
+import asyncio
 import json
 import logging
 import os
@@ -15,19 +16,18 @@ from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
-from .detection import Utterance, detect
+from .detection import ANALYSIS_CONCURRENCY, Utterance, detect
 from .gpu import run_gpu
 from .media import SourceError, VideoUnavailable, prepare, resolve
-from .queue import GpuStart, Queue
+from .queue import GpuStart, Queue, VideoMetadata
 from .watch import ScanError, community, run_watcher
 
 log = logging.getLogger("uvicorn.error")
 
 
-class RequestVideo(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class RequestVideo(VideoMetadata):
     videoId: str = Field(pattern=r"^(BV[a-zA-Z0-9]{10}|av[1-9][0-9]{0,18})$")
     cid: str | None = Field(None, pattern=r"^[1-9][0-9]{0,18}$")
     page: int | None = Field(None, ge=1, le=10000)
@@ -53,11 +53,16 @@ def analyze(state, job, lines, end, done):
     return sorted(old, key=lambda a: a["startMs"])
 
 
-def tick(state):
+def tick(state, *, stage="any"):
+    with state.queue.reserve(stage=stage, asr_only=getattr(state, "asr_only", False)) as job:
+        if job is None:
+            return False
+        process_job(state, job)
+        return True
+
+
+def process_job(state, job):
     q = state.queue
-    job = q.next_job(asr_only=getattr(state, "asr_only", False))
-    if not job:
-        return
     jid = job["id"]
     stage = "media" if job["status"] == "queued" else "analysis"
     try:
@@ -82,6 +87,7 @@ def tick(state):
             q.update(jid, end, [], done, keep_text=True)
             log.info("只转录 job=%s end_ms=%d done=%s", jid, end, done)
             return
+        log.info("开始分析 job=%s end_ms=%d engine=%s", jid, end, job["engine"])
         segments = analyze(state, job, lines, end, done)
         q.update(jid, end, segments, done)
         log.info("分析结果 job=%s end_ms=%d segments=%d done=%s", jid, end, len(segments), done)
@@ -141,21 +147,29 @@ def create_app(*, schedule=True):
     async def lifespan(app):
         stop = threading.Event()
 
-        def loop():
+        def loop(stage):
             expire_at = 0
-            while not stop.wait(0.5):
+            while not stop.is_set():
                 try:
-                    if time.monotonic() >= expire_at:
+                    if stage != "analysis" and time.monotonic() >= expire_at:
                         app.state.queue.expire()
                         expire_at = time.monotonic() + 3600
-                    tick(app.state)
+                    if not tick(app.state, stage=stage):
+                        stop.wait(0.5)
                 except Exception:
-                    log.exception("调度失败")
+                    log.exception("调度失败 stage=%s", stage)
                     stop.wait(3)
 
-        thread = threading.Thread(target=loop, daemon=True)
         if schedule:
-            thread.start()
+            # 每个分析线程只在空闲时领取一个任务，不把后续批量任务预先排到播放请求前面。
+            stages = ["any"] if asr_only else ["media"] + ["analysis"] * ANALYSIS_CONCURRENCY
+            threads = [
+                threading.Thread(target=loop, args=(stage,), name=f"bss-{stage}-{i}", daemon=True)
+                for i, stage in enumerate(stages)
+            ]
+            for thread in threads:
+                thread.start()
+            log.info("协调调度启动 analysis_workers=%d", stages.count("analysis"))
             if watch:
                 scanning = threading.Event()
                 scanning.set()
@@ -172,7 +186,9 @@ def create_app(*, schedule=True):
         finally:
             stop.set()
             if schedule:
-                thread.join(timeout=3)
+                # 停止领取新任务，等在途分析写回后再关闭共享 HTTP 客户端。
+                for thread in threads:
+                    await asyncio.to_thread(thread.join)
                 if watch:
                     watcher.join(timeout=3)
                     dispatcher.join(timeout=3)
@@ -242,7 +258,7 @@ def create_app(*, schedule=True):
             raise
         finally:
             try:
-                state.queue.record_playback(at, event["outcome"] == "hit", event=event)
+                state.queue.record_playback(at, event["outcome"] == "hit", event=event, info=req)
             except sqlite3.Error:
                 log.exception("记录实时请求统计失败")
 

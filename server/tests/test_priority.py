@@ -34,8 +34,12 @@ def test_realtime_moves_ahead_of_queue_and_batched_analysis(tmp_path):
     assert q.next_job()["id"] == job
     assert q.submit(BV, "1", 60, gpu=True)["jobId"] == job
     q.publish(job, [(0, 60000, b"pcm")])
-    assert q.next_job() is None
-    assert q.claim(1)["job"] == job
+    # 播放仍在等首个分片时，空闲的分析线程可以先处理批量任务。
+    assert q.next_job(stage="analysis")["id"] == other
+    claim = q.claim(1)
+    assert claim["job"] == job
+    assert q.complete(claim["lease"], [], 2)
+    assert q.next_job(stage="analysis")["id"] == job
 
 
 def test_cpu_claims_watched_chunks_first_without_stealing_leases(tmp_path):

@@ -3,15 +3,43 @@
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .detection import Utterance
 
 TTL = 7 * 86400
 TEXT_TTL = 3600
+
+
+class VideoMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    title: str | None = Field(None, max_length=150)
+    author: str | None = Field(None, max_length=60)
+    mid: str | None = Field(None, pattern=r"^[1-9][0-9]{0,18}$")
+
+    @field_validator("title", "author")
+    @classmethod
+    def clean_text(cls, value):
+        if value is None:
+            return None
+        return " ".join(value.replace("\x00", "").split()) or None
+
+
+def save_info(db, records):
+    """仅保存视频公开信息，缺失的字段不能覆盖已有值。"""
+    db.executemany(
+        """
+        INSERT INTO video_info(video,title,author,mid,published) VALUES(?,?,?,?,?)
+        ON CONFLICT(video) DO UPDATE SET
+            title=coalesce(excluded.title,title), author=coalesce(excluded.author,author),
+            mid=coalesce(excluded.mid,mid), published=coalesce(excluded.published,published)
+    """,
+        records,
+    )
 
 
 class GpuStart(BaseModel):
@@ -23,6 +51,8 @@ class GpuStart(BaseModel):
 class Queue:
     def __init__(self, path):
         self.path = path
+        self._dispatch_lock = threading.Lock()
+        self._running = set()
         with self.db() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -65,6 +95,7 @@ class Queue:
                     outcome TEXT NOT NULL, code INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS requests_by_time ON playback_requests(at);
+                CREATE INDEX IF NOT EXISTS playback_reuse ON playback_requests(job) WHERE outcome='reused';
                 CREATE UNIQUE INDEX IF NOT EXISTS request_creator ON playback_requests(job)
                     WHERE outcome='created';
                 CREATE TABLE IF NOT EXISTS foreground (
@@ -136,7 +167,7 @@ class Queue:
                 "INSERT OR IGNORE INTO metric_epochs VALUES('devices',?)", (int(time.time()),)
             )
 
-    def record_playback(self, at, hit, *, event=None):
+    def record_playback(self, at, hit, *, event=None, info=None):
         with self.db(True) as db:
             db.execute(
                 """INSERT INTO playback_counts(at,requests,hits) VALUES(?,1,?)
@@ -144,6 +175,9 @@ class Queue:
                 (at, int(hit)),
             )
             if event is not None:
+                # 社区命中不创建任务，视频信息和请求明细一起落库。
+                if info and (info.title or info.author or info.mid):
+                    save_info(db, [(event["video"], info.title, info.author, info.mid, None)])
                 db.execute(
                     """INSERT INTO playback_requests(at,device,video,cid,page,job,outcome,code)
                        VALUES(:at,:device,:video,:cid,:page,:job,:outcome,:code)""",
@@ -319,20 +353,47 @@ class Queue:
                 (time.time() - TTL, time.time() - TEXT_TTL),
             )
 
-    def next_job(self, *, asr_only=False):
+    @contextmanager
+    def reserve(self, *, stage, asr_only):
+        # 单协调进程内只锁定选取和登记。下载、模型请求及结果写入不持有调度锁。
+        with self._dispatch_lock:
+            job = self.next_job(stage=stage, asr_only=asr_only, exclude=self._running)
+            if job:
+                self._running.add(job["id"])
+        try:
+            yield job
+        finally:
+            if job:
+                with self._dispatch_lock:
+                    self._running.remove(job["id"])
+
+    def next_job(self, *, stage="any", asr_only=False, exclude=()):
         with self.db() as db:
-            # 每个任务只取第一个缺口。其他视频仍可以转录、分析或返回结果。
-            current = db.execute("SELECT jobs.* FROM foreground JOIN jobs ON job=id WHERE slot=1").fetchone()
-            active = db.execute("""
-                SELECT jobs.*, (SELECT min(start) FROM chunks
-                   WHERE job=jobs.id AND lines IS NULL) AS gap
-                FROM jobs WHERE status='transcribing' ORDER BY id IS (SELECT job FROM foreground) DESC,rowid
-            """).fetchall()
-            if current and (
-                current["status"] == "gpu_analyze" or (current["status"] == "queued" and len(active) < 2)
-            ):
-                return current
-            for job in active:
+            # 空位释放时按当前播放、就绪的实时转录、播放请求复用的 GPU 任务、普通批量排序。
+            rows = db.execute(
+                """
+                SELECT jobs.*,
+                       CASE WHEN status='transcribing' THEN
+                           (SELECT min(start) FROM chunks WHERE job=jobs.id AND lines IS NULL)
+                       END AS gap
+                FROM jobs
+                WHERE (:media AND status='queued'
+                       AND (SELECT count(*) FROM jobs WHERE status='transcribing')<2)
+                   OR (:analysis AND status IN ('transcribing','gpu_analyze'))
+                ORDER BY id IS (SELECT job FROM foreground) DESC,
+                         status='transcribing' DESC,
+                         CASE WHEN status='gpu_analyze' THEN EXISTS (
+                             SELECT 1 FROM playback_requests WHERE outcome='reused' AND job=jobs.id
+                         ) ELSE 0 END DESC,
+                         status='gpu_analyze' DESC, rowid
+                """,
+                {"media": stage in ("media", "any"), "analysis": stage in ("analysis", "any")},
+            )
+            for job in rows:
+                if job["id"] in exclude:
+                    continue
+                if job["status"] != "transcribing":
+                    return job
                 # 5 分钟以内的正片可一次读完，避免把半段教程误当植入或重复发送同一段。
                 step = 240000 if job["processed"] else 90000
                 if not asr_only and job["duration"] <= 300000:
@@ -343,17 +404,6 @@ class Queue:
                     or time.time() - job["updated"] > 300
                 ):
                     return job
-            if current and current["status"] == "transcribing":
-                return None
-            analysis = db.execute(
-                "SELECT * FROM jobs WHERE status='gpu_analyze' ORDER BY rowid LIMIT 1"
-            ).fetchone()
-            if analysis:
-                return analysis
-            if len(active) < 2:
-                return db.execute(
-                    "SELECT * FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1"
-                ).fetchone()
             return None
 
     def publish(self, job, chunks):

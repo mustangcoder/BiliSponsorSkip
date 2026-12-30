@@ -1,5 +1,7 @@
 import itertools
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Lock
 
 import httpx
 import pytest
@@ -156,3 +158,44 @@ def test_both_unavailable_preserves_official_retries_and_next_window_resets():
         assert hosts == ["inferaft.com"] + ["api.deepseek.com"] * 3
         assert detect(client, lines, "official", "test", inferaft_key="primary") == []
         assert hosts[-1] == "inferaft.com"
+
+
+def test_inferaft_shares_two_slots_across_playback_and_batch():
+    start = Barrier(6)
+    lock = Lock()
+    full, overflow, release = Event(), Event(), Event()
+    active = 0
+    calls = []
+
+    def reply(req):
+        nonlocal active
+        assert req.url.host == "inferaft.com"
+        with lock:
+            calls.append(req.headers["authorization"])
+            active += 1
+            if active == 2:
+                full.set()
+            if active > 2:
+                overflow.set()
+        try:
+            assert release.wait(5)
+            return completion()
+        finally:
+            with lock:
+                active -= 1
+
+    def run(i):
+        start.wait(timeout=5)
+        scope = "完整分 P" if i % 2 else "长视频局部，含回看上下文"
+        return detect(client, lines, "official", "test", scope, f"test-key-{i % 2}")
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client, ThreadPoolExecutor(6) as pool:
+        futures = [pool.submit(run, i) for i in range(6)]
+        try:
+            assert full.wait(3)
+            assert not overflow.wait(0.2)
+        finally:
+            release.set()
+        assert all(f.result(timeout=5) == [] for f in futures)
+    assert not overflow.is_set()
+    assert sorted(calls) == ["Bearer test-key-0"] * 3 + ["Bearer test-key-1"] * 3

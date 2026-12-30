@@ -254,3 +254,31 @@ def test_device_request_outcomes_and_page(client, monkeypatch):
             ("tv", "reused", 200, "7", None, job),
         ]
     assert totals(q) == (3, 0)
+
+
+def test_client_metadata_persists_on_community_and_cache_hit(client, monkeypatch):
+    q = client.app.state.queue
+    monkeypatch.setattr(api, "community", lambda *a: {"7": [{"startMs": 2000, "endMs": 4000}]})
+    body = {**BODY, "title": "  视频标题\n ", "author": "测试作者", "mid": "123"}
+    assert client.post("/v1/jobs", headers=AUTH, json=body).json()["source"] == "community"
+    with q.db() as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert tuple(db.execute("SELECT title,author,mid FROM video_info").fetchone()) == (
+            "视频标题", "测试作者", "123",
+        )
+    job = q.submit(BV, "7", 60, gpu=True)["jobId"]
+    q.publish(job, [(0, 60000, b"fake")])
+    q.update(job, 60000, [], True)
+    assert client.post("/v1/jobs", headers=AUTH, json={**BODY, "title": "更新标题", "author": " "}).json()["jobId"] == job
+    assert client.post("/v1/jobs", headers=AUTH, json=BODY).json()["jobId"] == job
+    with Queue(q.path).db() as db:
+        assert tuple(db.execute("SELECT title,author,mid FROM video_info").fetchone()) == (
+            "更新标题", "测试作者", "123",
+        )
+    assert totals(q) == (3, 2)
+
+
+@pytest.mark.parametrize("invalid", [{"mid": "-2"}, {"title": "a" * 151}, {"author": "x" * 61}, {"title": 7}])
+def test_reject_invalid_metadata(client, invalid):
+    assert client.post("/v1/jobs", headers=AUTH, json={**BODY, **invalid}).status_code == 422
+    assert totals(client.app.state.queue) == (0, 0)

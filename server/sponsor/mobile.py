@@ -11,13 +11,12 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
-from sponsor.queue import GpuStart
+from sponsor.queue import GpuStart, VideoMetadata
 
 
-class Video(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class Video(VideoMetadata):
     videoId: str = Field(pattern=r"^BV[A-Za-z0-9]{10}$")
     cid: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
 
@@ -98,7 +97,7 @@ def create_mobile(upstream, binding, invite_hash, tv_invite_hash=""):
     def submit(video: Video, authorization: str = Header(""), x_bss_device: str = Header("")):
         check(authorization, x_bss_device)
         # 仅使用通过绑定校验的设备类型，不转发外部传入的统计头。
-        return forward("/v1/jobs", video.model_dump(), device=x_bss_device or "phone")
+        return forward("/v1/jobs", video.model_dump(exclude_none=True), device=x_bss_device or "phone")
 
     @app.get("/v1/jobs/{job}")
     def get_job(job: str, authorization: str = Header(""), x_bss_device: str = Header("")):

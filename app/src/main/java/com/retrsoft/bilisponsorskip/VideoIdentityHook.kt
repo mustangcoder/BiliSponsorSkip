@@ -98,6 +98,8 @@ internal class VideoIdentityHook(
 
     fun install() {
         val installed = mutableListOf<String>()
+        runCatching { installDetailMetadata() }
+            .onFailure { Log.d("视频标题监听不可用：${it.javaClass.simpleName}") }
         installPlayerUniteHooks()?.let(installed::add)
         installModernDetailIdentityHook()?.let(installed::add)
         installLegacyVideoDetailHook()?.let(installed::add)
@@ -167,6 +169,28 @@ internal class VideoIdentityHook(
             }
         })
         return "modern-detail-scope(${scopeClass.name}.${scopeMethod.name}:white=c/d/e,pink=b/c/d)"
+    }
+
+    // 9.25.0 的播放响应只有 AID 和 CID。详情响应另含 Arc 标题与 Owner 昵称。
+    // 仅观察宿主已读取的详情，不改变播放身份，也不主动发起详情请求。
+    private fun installDetailMetadata() {
+        val type = XposedHelpers.findClassIfExists("com.bapis.bilibili.app.viewunite.v1.ViewReply", classLoader)
+            ?: return
+        XposedBridge.hookMethod(type.getDeclaredMethod("getArc"), object : XC_MethodHook() {
+            private var last = WeakReference<Any>(null)
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val reply = param.thisObject ?: return
+                if (last.get() === reply) return
+                val arc = param.result ?: return
+                val bvid = arc.stringOrNull("getBvid")?.takeIf { it.startsWith("BV") }
+                    ?: arc.longOrNull("getAid")?.takeIf { it > 0 }?.let(BvId::fromAid) ?: return
+                val owner = reply.callOrNull("getOwner")
+                PlaybackInfo.remember(
+                    bvid, arc.stringOrNull("getTitle"), owner?.stringOrNull("getTitle"), owner?.longOrNull("getMid"),
+                )
+                last = WeakReference(reply)
+            }
+        })
     }
 
     private fun installPlayerUniteHooks(): String? {
@@ -357,6 +381,11 @@ internal class VideoIdentityHook(
             return
         }
         lastResolvedBvid = identity.bvid
+        val owner = detail.callOrNull("getOwner")
+        PlaybackInfo.remember(
+            identity.bvid, detail.stringOrNull("getTitle"), owner?.stringOrNull("getName"),
+            owner?.longOrNull("getMid"),
+        )
         lastStoryVideo = SkipController.VideoKey(identity.bvid, identity.cid)
         controller.updateVideo(identity.bvid, identity.cid)
         Log.d("active story identity: ${identity.bvid}+${identity.cid}")

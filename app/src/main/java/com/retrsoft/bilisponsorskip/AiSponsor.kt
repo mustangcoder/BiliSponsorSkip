@@ -128,7 +128,7 @@ internal fun requestAi(config: AiConfig, key: SkipController.VideoKey, job: Stri
             connection.requestMethod = "POST"
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
-            val payload = JSONObject().put("videoId", key.bvid).put("cid", key.cid)
+            val payload = PlaybackInfo.payload(key.bvid, key.cid)
             connection.outputStream.use { it.write(payload.toString().toByteArray()) }
         }
         if (connection.responseCode != 200) throw IOException("AI HTTP ${connection.responseCode}")

@@ -56,7 +56,7 @@ internal class AiSettings(context: Context) {
             addView(enabled)
             addView(TextView(activity).apply {
                 text = (if (personal) "首次开启会自动绑定本机。\n" else "仅填写你信任的 HTTPS 地址。\n") +
-                    "播放时向自建服务发送 BV 号和分 P 编号。优先复用已有标记，缺少标记时转录公开音频并交给 DeepSeek 分析。跳过方式沿用“赞助/恰饭”设置。"
+                    "请求识别时向自建服务发送 BV 号、分 P 编号及可用的公开标题、UP 主昵称和 UID。优先复用已有标记，缺少标记时转录公开音频并交给模型分析。跳过方式沿用“赞助/恰饭”设置。"
 
             })
             if (!personal) {
