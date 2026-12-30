@@ -19,7 +19,13 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import Field
 
-from .detection import ANALYSIS_CONCURRENCY, QiniuCooldown, Utterance, detect
+from .detection import (
+    ANALYSIS_CONCURRENCY,
+    InferaftCooldown,
+    QiniuCooldown,
+    Utterance,
+    detect,
+)
 from .gpu import run_gpu
 from .media import SourceError, VideoUnavailable, prepare, resolve
 from .queue import GpuStart, Queue, VideoMetadata
@@ -34,7 +40,7 @@ class RequestVideo(VideoMetadata):
     page: int | None = Field(None, ge=1, le=10000)
 
 
-def analyze(state, job, lines, end, done):
+def analyze(state, job, lines, end, done, realtime=False):
     # 重看最近五分钟，以覆盖上次窗口尾部还没结束的广告。只发布已经结束的区间。
     watermark = job["processed"] - 300000
     old = json.loads(job["segments"])
@@ -49,6 +55,8 @@ def analyze(state, job, lines, end, done):
         getattr(state, "inferaft_key", ""),
         getattr(state, "qiniu_key", ""),
         getattr(state, "qiniu_cooldown", None),
+        getattr(state, "inferaft_cooldown", None),
+        realtime,
     )
     for ad in fresh:
         if not done and ad["endMs"] >= end - 2000:
@@ -97,8 +105,10 @@ def process_job(state, job):
             q.update(jid, end, [], done, keep_text=True)
             log.info("只转录 job=%s end_ms=%d done=%s", jid, end, done)
             return
-        log.info("开始分析 job=%s end_ms=%d engine=%s", jid, end, job["engine"])
-        segments = analyze(state, job, lines, end, done)
+        # 批量任务被播放端复用时也走短超时，保留原始来源供看板统计。
+        realtime = bool(job["is_foreground"] or job["reused"] or job["status"] == "transcribing")
+        log.info("开始分析 job=%s end_ms=%d engine=%s realtime=%s", jid, end, job["engine"], realtime)
+        segments = analyze(state, job, lines, end, done, realtime)
         q.update(jid, end, segments, done)
         log.info("分析结果 job=%s end_ms=%d segments=%d done=%s", jid, end, len(segments), done)
     except (
@@ -222,6 +232,7 @@ def create_app(*, schedule=True):
     state.model = os.environ.get("DEEPSEEK_MODEL", "deepseek-flash")
     # 两种模式不共享缓存，防止只转录任务被误判为无广告。
     db_path = os.environ.get("DB_PATH", "jobs.sqlite3")
+    state.inferaft_cooldown = InferaftCooldown(Path(db_path + ".inferaft.cooldown")) if inferaft_key else None
     state.qiniu_cooldown = QiniuCooldown(Path(db_path + ".qiniu.cooldown")) if qiniu_key else None
     state.queue = Queue(db_path + ".asr.sqlite3" if asr_only else db_path)
 

@@ -25,6 +25,9 @@ def test_timed_units_and_pauses():
 
 @pytest.fixture(autouse=True)
 def no_retry_delay(monkeypatch):
+    from sponsor import detection
+
+    monkeypatch.setattr(detection, "_inferaft_cooldown", detection.InferaftCooldown())
     monkeypatch.setattr("sponsor.detection.time.sleep", lambda _: None)
 
 
@@ -384,3 +387,144 @@ def test_qiniu_retry_after_http_date_and_logs(qiniu_clock, caplog):
     cooldown.observe(response)
     assert cooldown.until == now + 1200
     assert "活动全局限制" in caplog.text and "private-body" not in caplog.text
+
+
+def test_inferaft_shared_limit_restart_and_single_probe(tmp_path, monkeypatch, caplog):
+    from sponsor import detection
+
+    now = detection.QINIU_FREE_END - 3600
+    monkeypatch.setattr(detection.time, "time", lambda: now)
+    path = tmp_path / "jobs.inferaft.cooldown"
+    cooldown = detection.InferaftCooldown(path)
+    release, probing = Event(), Event()
+    hosts = []
+
+    def reply(req):
+        hosts.append(req.url.host)
+        if len(hosts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "127"}, text="保密响应")
+        if req.url.host == "inferaft.com" and not probing.is_set():
+            probing.set()
+            assert release.wait(3)
+        return completion()
+
+    def run(live):
+        return detect(
+            client,
+            lines,
+            "official",
+            "test",
+            inferaft_key="primary",
+            qiniu_key="free",
+            qiniu_cooldown=detection.QiniuCooldown(),
+            inferaft_cooldown=cooldown,
+            realtime=live,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client, ThreadPoolExecutor(2) as pool:
+        assert run(False) == []
+        assert path.read_text() == str(int(now + 127))
+        cooldown = detection.InferaftCooldown(path)
+        now += 126
+        assert run(True) == run(False) == []
+        assert hosts == ["inferaft.com"] + ["api.qnaigc.com"] * 3
+        now += 1
+        probe = pool.submit(run, False)
+        try:
+            assert probing.wait(2)
+            assert run(True) == []
+            assert hosts[-2:] == ["inferaft.com", "api.qnaigc.com"]
+        finally:
+            release.set()
+        assert probe.result(timeout=3) == []
+        assert run(True) == []
+        assert hosts[-1] == "inferaft.com"
+    assert "保密响应" not in caplog.text
+
+
+def test_realtime_timeout_does_not_block_batch_or_override_429(monkeypatch):
+    from sponsor import detection
+
+    now = detection.QINIU_FREE_END - 3600
+    monkeypatch.setattr(detection.time, "time", lambda: now)
+    cooldown = detection.InferaftCooldown()
+    calls = []
+
+    def reply(req):
+        timeout = req.extensions["timeout"]
+        calls.append((req.url.host, timeout["connect"], timeout["read"]))
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("超时")
+        if len(calls) == 4:
+            return httpx.Response(429)
+        return completion()
+
+    def run(live):
+        return detect(
+            client,
+            lines,
+            "official",
+            "test",
+            inferaft_key="primary",
+            qiniu_key="free",
+            qiniu_cooldown=detection.QiniuCooldown(),
+            inferaft_cooldown=cooldown,
+            realtime=live,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        assert run(True) == run(True) == run(False) == []
+        now += 59
+        assert run(False) == run(True) == []
+        now += 1
+        assert run(True) == []
+    assert calls == [
+        ("inferaft.com", 2, 5),
+        ("api.qnaigc.com", 2, 5),
+        ("api.qnaigc.com", 2, 5),
+        ("inferaft.com", 5, 20),
+        ("api.qnaigc.com", 5, 20),
+        ("api.qnaigc.com", 5, 20),
+        ("api.qnaigc.com", 2, 5),
+        ("inferaft.com", 2, 5),
+    ]
+
+
+def test_inferaft_late_429_cannot_shorten_cooldown(tmp_path, monkeypatch):
+    from sponsor import detection
+
+    now = detection.QINIU_FREE_END - 3600
+    monkeypatch.setattr(detection.time, "time", lambda: now)
+    path = tmp_path / "jobs.inferaft.cooldown"
+    cooldown = detection.InferaftCooldown(path)
+    both = Barrier(2)
+    longer_returned = Event()
+
+    def reply(req):
+        if req.url.host == "api.deepseek.com":
+            return completion()
+        both.wait(timeout=3)
+        if req.extensions["timeout"]["read"] == 5:
+            assert longer_returned.wait(3)
+            return httpx.Response(429, headers={"Retry-After": "1"})
+        return httpx.Response(429, headers={"Retry-After": "180"})
+
+    def run(live):
+        return detect(
+            client,
+            lines,
+            "official",
+            "test",
+            inferaft_key="primary",
+            inferaft_cooldown=cooldown,
+            realtime=live,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(run, True)
+        try:
+            assert run(False) == []
+        finally:
+            longer_returned.set()
+        assert first.result(timeout=3) == []
+    assert int(path.read_text()) == now + 180

@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -65,8 +66,11 @@ def _qiniu_limit(response, now):
     return reason, min(QINIU_FREE_END, max(until, retry))
 
 
-class QiniuCooldown:
+class _Cooldown:
     """单协调器的两个线程共享截止时间。只保存时间戳，重启后继续冷却。"""
+
+    name = ""
+    expires = math.inf
 
     def __init__(self, path: Path | None = None):
         self.path = path
@@ -74,11 +78,33 @@ class QiniuCooldown:
         self.until = 0.0
         if path is not None:
             try:
-                self.until = min(float(int(path.read_text())), QINIU_FREE_END)
+                self.until = min(float(int(path.read_text())), self.expires)
             except FileNotFoundError:
                 pass
             except (OSError, ValueError, OverflowError) as exc:
-                log.warning("读取七牛云冷却时间失败 type=%s", type(exc).__name__)
+                log.warning("读取%s冷却时间失败 type=%s", self.name, type(exc).__name__)
+
+    def extend(self, reason, status, now, until):
+        with self.lock:
+            # 后到的短限流不能覆盖此前的长冷却。
+            self.until = max(self.until, until)
+            if self.path is not None:
+                tmp = self.path.with_suffix(".tmp")
+                try:
+                    tmp.write_text(str(math.ceil(self.until)))
+                    tmp.replace(self.path)
+                except OSError as exc:
+                    log.warning("%s冷却时间仅在内存生效 type=%s", self.name, type(exc).__name__)
+            log.warning(
+                "%s冷却 reason=%s http=%d seconds=%d until=%s",
+                self.name, reason, status, math.ceil(self.until - now),
+                datetime.fromtimestamp(self.until, BEIJING).isoformat(timespec="seconds"),
+            )
+
+
+class QiniuCooldown(_Cooldown):
+    name = "七牛云"
+    expires = QINIU_FREE_END
 
     def available(self):
         with self.lock:
@@ -90,23 +116,50 @@ class QiniuCooldown:
         if limit is None:
             return
         reason, until = limit
+        self.extend(reason, response.status_code, now, until)
+
+
+class InferaftCooldown(_Cooldown):
+    name = "Inferaft"
+
+    def __init__(self, path: Path | None = None):
+        super().__init__(path)
+        self.realtime_until = 0.0
+        self.probing = False
+
+    @contextmanager
+    def attempt(self, realtime):
+        # 在获得并发名额后复查。冷却到期只放行一个探测，其他窗口直接用备用接口。
         with self.lock:
-            # 后到的短限流不能覆盖此前的长冷却。
-            self.until = max(self.until, until)
-            if self.path is not None:
-                tmp = self.path.with_suffix(".tmp")
-                try:
-                    tmp.write_text(str(math.ceil(self.until)))
-                    tmp.replace(self.path)
-                except OSError as exc:
-                    log.warning("七牛云冷却时间仅在内存生效 type=%s", type(exc).__name__)
-            log.warning(
-                "七牛云冷却 reason=%s http=%d seconds=%d until=%s",
-                reason, response.status_code, math.ceil(self.until - now),
-                datetime.fromtimestamp(self.until, BEIJING).isoformat(timespec="seconds"),
-            )
+            now = time.time()
+            allowed = not self.probing and now >= self.until and (not realtime or now >= self.realtime_until)
+            probe = allowed and self.until > 0
+            if probe:
+                self.probing = True
+        try:
+            yield allowed
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                now = time.time()
+                retry = _retry_after(exc.response.headers.get("Retry-After", "").strip(), now)
+                self.extend("限流", 429, now, max(now + 60, retry))
+            raise
+        except httpx.ReadTimeout:
+            if realtime:
+                # 短超时不能证明工作区被限流，仍允许批量任务使用更长的等待时间。
+                with self.lock:
+                    self.realtime_until = time.time() + 60
+                log.info("Inferaft 实时读取超时，仅实时冷却 seconds=60")
+            raise
+        finally:
+            if probe:
+                with self.lock:
+                    self.probing = False
+                    if self.until <= time.time():
+                        self.until = 0.0
 
 
+_inferaft_cooldown = InferaftCooldown()
 _qiniu_cooldown = QiniuCooldown()
 
 
@@ -179,6 +232,8 @@ def detect(
     inferaft_key: str = "",
     qiniu_key: str = "",
     qiniu_cooldown: QiniuCooldown | None = None,
+    inferaft_cooldown: InferaftCooldown | None = None,
+    realtime: bool = False,
 ) -> list[dict]:
     if not lines:
         return []
@@ -194,28 +249,31 @@ def detect(
         "temperature": 0,
         "max_tokens": 2048,
     }
+    timeout = httpx.Timeout(5, connect=2) if realtime else httpx.Timeout(20, connect=5)
     if inferaft_key:
+        primary = inferaft_cooldown or _inferaft_cooldown
         try:
-            with _INFERAFT_SLOTS:
-                content = _completion(
-                    client,
-                    "https://inferaft.com/v1/chat/completions",
-                    inferaft_key,
-                    {**payload, "model": "deepseek-v4.1-flash"},
-                    timeout=httpx.Timeout(20, connect=5),
-                )
-            result = _segments(content, lines)
+            with _INFERAFT_SLOTS, primary.attempt(realtime) as allowed:
+                if allowed:
+                    content = _completion(
+                        client,
+                        "https://inferaft.com/v1/chat/completions",
+                        inferaft_key,
+                        {**payload, "model": "deepseek-v4.1-flash"},
+                        timeout=timeout,
+                    )
+                    result = _segments(content, lines)
+                    log.info("Inferaft 分析完成 segments=%d", len(result))
+                    return result
+                log.info("Inferaft 冷却跳过 realtime=%s", realtime)
         except (httpx.HTTPError, ValueError) as exc:
             # 只记录分类，不把响应原文、转录或密钥写入日志。
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
             log.warning("Inferaft 分析失败，尝试下一接口 type=%s http=%s", type(exc).__name__, status)
-        else:
-            log.info("Inferaft 分析完成 segments=%d", len(result))
-            return result
 
     cooldown = qiniu_cooldown or _qiniu_cooldown
     if qiniu_key and cooldown.available():
-        result = _try_qiniu(client, lines, qiniu_key, payload, cooldown)
+        result = _try_qiniu(client, lines, qiniu_key, payload, cooldown, timeout)
         if result is not None:
             return result
 
@@ -242,14 +300,14 @@ def detect(
     return result
 
 
-def _try_qiniu(client, lines, key, payload, cooldown):
+def _try_qiniu(client, lines, key, payload, cooldown, timeout):
     try:
         content = _completion(
             client,
             "https://api.qnaigc.com/v1/chat/completions",
             key,
             {**payload, "model": "qiniu/conatus-free"},
-            timeout=httpx.Timeout(20, connect=5),
+            timeout=timeout,
             cooldown=cooldown,
         )
         result = _segments(content, lines)
@@ -262,13 +320,22 @@ def _try_qiniu(client, lines, key, payload, cooldown):
 
 
 def _completion(client, url, key, payload, timeout, *, cooldown=None):
-    response = client.post(
-        url,
-        headers={"Authorization": f"Bearer {key}"},
-        json=payload,
-        timeout=timeout,
-        follow_redirects=False,
-    )
+    start = time.monotonic()
+    response = None
+    try:
+        response = client.post(
+            url,
+            headers={"Authorization": f"Bearer {key}"},
+            json=payload,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+    finally:
+        log.info(
+            "模型请求 host=%s http=%s elapsed_ms=%d",
+            httpx.URL(url).host, response.status_code if response is not None else None,
+            round((time.monotonic() - start) * 1000),
+        )
     if cooldown and response.is_error:
         cooldown.observe(response)
     response.raise_for_status()

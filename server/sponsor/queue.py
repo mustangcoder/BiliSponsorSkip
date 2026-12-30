@@ -379,7 +379,10 @@ class Queue:
             # 空位释放时按当前播放、就绪的实时转录、播放请求复用的 GPU 任务、普通批量排序。
             rows = db.execute(
                 """
-                SELECT jobs.*,
+                SELECT jobs.*, id IS (SELECT job FROM foreground) AS is_foreground,
+                       CASE WHEN status='gpu_analyze' THEN EXISTS (
+                           SELECT 1 FROM playback_requests WHERE outcome='reused' AND job=jobs.id
+                       ) ELSE 0 END AS reused,
                        CASE WHEN status='transcribing' THEN
                            (SELECT min(start) FROM chunks WHERE job=jobs.id AND lines IS NULL)
                        END AS gap
@@ -387,11 +390,7 @@ class Queue:
                 WHERE (:media AND status='queued'
                        AND (SELECT count(*) FROM jobs WHERE status='transcribing')<2)
                    OR (:analysis AND status IN ('transcribing','gpu_analyze'))
-                ORDER BY id IS (SELECT job FROM foreground) DESC,
-                         status='transcribing' DESC,
-                         CASE WHEN status='gpu_analyze' THEN EXISTS (
-                             SELECT 1 FROM playback_requests WHERE outcome='reused' AND job=jobs.id
-                         ) ELSE 0 END DESC,
+                ORDER BY is_foreground DESC, status='transcribing' DESC, reused DESC,
                          status='gpu_analyze' DESC, rowid
                 """,
                 {"media": stage in ("media", "any"), "analysis": stage in ("analysis", "any")},

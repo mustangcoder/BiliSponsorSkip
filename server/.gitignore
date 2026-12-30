@@ -15,3 +15,5 @@ model/
 *.session
 *.qiniu.cooldown
 *.qiniu.tmp
+*.inferaft.cooldown
+*.inferaft.tmp

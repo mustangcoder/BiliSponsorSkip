@@ -160,3 +160,25 @@ def test_reused_batch_jumps_ahead_and_reservation_released(service):
             assert retry["origin"] == "batch"
     assert q.get(background)["status"] == "queued"
     service.state.http.close()
+
+
+def test_playback_reuses_batch_with_short_timeout(service):
+    state = service.state
+    q = state.queue
+    first, live = batch(q, "1"), batch(q, "2")
+    assert q.cached(BV, "2", playback=True)["jobId"] == live
+    calls = []
+
+    def reply(req):
+        calls.append(req.extensions["timeout"]["read"])
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ads":[]}'}}]}
+        )
+
+    state.http.close()
+    with httpx.Client(transport=httpx.MockTransport(reply)) as state.http:
+        assert api.tick(state, stage="analysis")
+        assert q.get(live)["status"] == "ready"
+        assert api.tick(state, stage="analysis")
+        assert q.get(first)["status"] == "ready"
+    assert calls == [5, 20]
