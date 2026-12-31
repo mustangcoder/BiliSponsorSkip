@@ -17,3 +17,5 @@ model/
 *.qiniu.tmp
 *.inferaft.cooldown
 *.inferaft.tmp
+*.adaption.limit
+*.adaption.tmp

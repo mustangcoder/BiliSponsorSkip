@@ -14,7 +14,8 @@ BV = "BV1aaaaaaaaa"
 
 
 @pytest.fixture
-def service(tmp_path, monkeypatch):
+def service(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("ADAPTION_API_KEY", getattr(request, "param", ""))
     monkeypatch.setenv("DB_PATH", str(tmp_path / "jobs"))
     monkeypatch.setenv("CLIENT_TOKEN", "c" * 32)
     monkeypatch.setenv("WORKER_TOKEN", "w" * 32)
@@ -44,6 +45,7 @@ def wait_for(check):
         time.sleep(0.02)
 
 
+@pytest.mark.parametrize("service", ["", "adaption-test"], indirect=True)
 def test_two_slots_live_first_and_no_duplicate(service, monkeypatch):
     q = service.state.queue
     queued = [batch(q, cid) for cid in ("1", "2", "3")]
@@ -52,7 +54,7 @@ def test_two_slots_live_first_and_no_duplicate(service, monkeypatch):
     lock = threading.Lock()
 
     def reply(req):
-        assert req.url.host == "inferaft.com"
+        assert req.url.host == ("api.prod.adaptionlabs.ai" if service.state.adaption else "inferaft.com")
         cid = json.loads(json.loads(req.content)["messages"][1]["content"])[0][1]
         with lock:
             calls.append(cid)

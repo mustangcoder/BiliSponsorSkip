@@ -1,6 +1,6 @@
 # 自建 AI 广告识别服务
 
-用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后可按配置依次调用 Inferaft、七牛云免费模型和 DeepSeek 官方接口。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
+用于自己有权处理的 B 站公开视频。协调器在仅转录模式下访问 B 站，开启广告分析后可按配置依次调用 Adaption Labs、Inferaft、七牛云免费模型和 DeepSeek 官方接口。转录节点仅需访问协调器。按需转录无需 GPU，关注投稿的批量转录使用 Kaggle GPU。协调器下载一次音轨并切分，节点主动领取 16 kHz 单声道 PCM。多台机器可以处理同一视频，快的机器会自动多领任务。
 
 ## 安装
 
@@ -20,9 +20,15 @@ cp -n .env.example .env
 python -c 'import secrets;print(secrets.token_urlsafe(32));print(secrets.token_urlsafe(32))'
 ```
 
-将两行随机值分别填入本机 .env 的 CLIENT_TOKEN 和 WORKER_TOKEN。如果只转录，设置 ASR_ONLY=1 并保留密钥为空。使用广告识别时填入 DEEPSEEK_API_KEY。不要提交、截图或把整个文件分发给节点。默认模型为 deepseek-flash，可通过 DEEPSEEK_MODEL 切换。真实模型请求可能计费，按 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 核对。模型只接收提示词、编号及语句，不接收音频、BV 号、CID 或客户端令牌。
+将两行随机值分别填入本机 .env 的 CLIENT_TOKEN 和 WORKER_TOKEN。如果只转录，设置 ASR_ONLY=1 并保留密钥为空。使用广告识别时填入 DEEPSEEK_API_KEY。不要提交、截图或把整个文件分发给节点。官方兜底模型默认为 deepseek-flash，可通过 DEEPSEEK_MODEL 切换。真实模型请求可能计费，按 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 核对。模型只接收提示词、编号及语句，不接收音频、BV 号、CID 或客户端令牌。
 
-如需优先使用 [Inferaft](https://inferaft.com/docs)，在协调器的 .env 填入独立的 `INFERAFT_API_KEY` 并重启协调器。留空时跳过这一项。请核对 Inferaft 工作区的免费资格、额度和付费设置。程序无法根据 HTTP 成功响应判断是否扣费。
+首选 [Adaption Labs](https://docs.adaptionlabs.ai/inference-stacks/models) 的 `qwen4-35b-a3b`。仅在协调器配置独立的 `ADAPTION_API_KEY`，留空则跳过。使用 Chat Completions，设置 `reasoning_effort=none`、`response_format=json_object` 和 `store=false`。按平台实际套餐与账户余额结算，服务无法判断是否已用完赠送额度。
+
+Adaption 的两个分析线程共享一个 60 秒滚动窗口，合计最多 25 次、25 万 Token。普通批量最多使用 20 次、20 万 Token，保留余量给播放请求。发出前按输入 UTF-8 字节、消息开销及最大输出预留，返回后用实际用量修正。配额不足直接尝试下一家。其他应用共享同一组织额度时，本机无法感知其消耗。
+
+Adaption 返回 429 时冷却 60 秒，401、402、403 时冷却 1 小时，其他网络、响应与区间错误冷却 30 秒。如果 Retry-After 指定更晚的截止时间，以该时间为准。仅实时读取超时则只暂停实时调用 60 秒。共享冷却到期仅放行一个请求探测。限流与冷却状态保存到 `DB_PATH` 追加 `.adaption.limit` 的文件，不保存密钥或转录。不要将该文件分发给节点。
+
+如需使用 [Inferaft](https://inferaft.com/docs)，在协调器的 .env 填入独立的 `INFERAFT_API_KEY` 并重启协调器。留空时跳过这一项。请核对 Inferaft 工作区的免费资格、额度和付费设置。程序无法根据 HTTP 成功响应判断是否扣费。
 
 [Inferaft 免费工作区](https://inferaft.com/docs)的所有密钥合计最多同时处理 2 个请求。协调器用两个线程分析不同分 P，实时播放和批量分析共享这两个名额。每个线程在空闲时领取一项任务，直到结果写入或失败后才释放该分 P。同一分 P 的滚动窗口按顺序执行。调用入口另有并发上限，本地等待不会触发官方接口回退。其他进程或应用占用的额度无法由此进程统计。
 
@@ -32,7 +38,7 @@ python -c 'import secrets;print(secrets.token_urlsafe(32));print(secrets.token_u
 
 七牛云冷却仅作用于该备用接口，不阻塞任务。每分钟请求数超限和未分类的 HTTP 429 冷却 60 秒，活动全局限流冷却 15 分钟，明确的日额度耗尽等到下一个北京时间零点。若 Retry-After 指定更晚的时间，尊重该时间。并发响应保留较晚的截止时间。实时和批量共用此状态，重启后从 `DB_PATH` 后追加 `.qiniu.cooldown` 的文件中恢复。文件仅含到期时间戳。
 
-每个窗口优先试 Inferaft，然后是七牛云。两个免费接口各尝试一次，冷却期间直接跳过，不占用线程等待。按领取分析窗口时的播放状态选择超时，已发出的请求继续执行。
+每个窗口先试 Adaption Labs，再试 Inferaft、七牛云，最后使用 DeepSeek 官方接口。前三家各尝试一次，冷却期间直接跳过，不占用线程等待。按领取分析窗口时的播放状态选择超时，已发出的请求继续执行。
 
 | 任务 | 每个免费接口的连接超时 | 每个免费接口的读取超时 |
 | --- | --- | --- |
@@ -41,7 +47,7 @@ python -c 'import secrets;print(secrets.token_urlsafe(32));print(secrets.token_u
 
 Inferaft 返回 HTTP 429 后，实时和批量共用 60 秒冷却。如果 Retry-After 指定了更晚的时间，则采用该时间。并发响应只延长冷却，截止时间以时间戳保存在 `DB_PATH` 追加 `.inferaft.cooldown` 的文件中。到期后只允许一个窗口先尝试恢复，其他并发窗口直接使用备用接口。实时请求读取 Inferaft 超时后，仅在内存中暂停实时调用 60 秒，普通批量仍可使用 Inferaft。
 
-以上连接和读取超时按网络操作分别生效，不是整个分析任务的时限。实时任务可能更频繁地回退到付费接口。网络错误、限流、无效 JSON、响应截断或区间校验失败时再试下一家。有效的无广告结论直接采用。免费接口均不可用时，服务会将相同短句发给可能收费的 DeepSeek 官方接口，保留原有重试策略。三方凭证互相独立，不跟随重定向。已有缓存不重跑。修改配置后需重启协调器。
+以上连接和读取超时按网络操作分别生效，不是整个分析任务的时限。实时任务可能更频繁地回退到付费接口。网络错误、限流、无效 JSON、响应截断或区间校验失败时再试下一家。有效的无广告结论直接采用。前三家均不可用时，服务会将相同短句发给可能收费的 DeepSeek 官方接口，保留原有重试策略。四家凭证互相独立，不跟随重定向。已有缓存不重跑。修改配置后需重启协调器。
 
 ```bash
 set -a
@@ -146,7 +152,7 @@ ruff check sponsor tests kaggle
 
 ## 仅转录模式
 
-协调器设置 `ASR_ONLY=1` 后，不加载 Inferaft、七牛云和 DeepSeek 密钥，也不调用模型。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
+协调器设置 `ASR_ONLY=1` 后，不加载 Adaption Labs、Inferaft、七牛云和 DeepSeek 密钥，也不调用模型。此时只需要 CLIENT_TOKEN 和 WORKER_TOKEN 两个不同的随机令牌。独立数据库路径为 DB_PATH 后追加 `.asr.sqlite3`。切换模式需要重启协调器，广告模式与转录模式不共用任务缓存。
 
 沿用 POST /v1/jobs 提交视频，GET /v1/jobs/{jobId} 查询进度。仅转录模式完成后返回 `transcribed`，用相同客户端令牌 GET /v1/jobs/{jobId}/transcript 取回 `lines`。每项的 start 和 end 为对应分 P 起点算起的毫秒数，text 为识别文字。未完成时返回 409，转录完成一小时后不可读并在下次定时清理时删除。节点令牌不能读取转录结果。此模式不向 Android 提供广告判定。
 
@@ -158,7 +164,7 @@ ruff check sponsor tests kaggle
 
 ### 播放优先级和 GPU 领取
 
-- 协调器使用 GPU_DISPATCH_URL 指定手机入口的 HTTPS 地址，路径为 /v1/gpu/start，GPU_DISPATCH_CA 指定校验服务器的公开 CA 文件。服务证书须有匹配的 SAN 和颁发机构密钥标识。私有脚本只附本批次随机领取票据和公开证书，不包含长期登录令牌或私钥。未配置该 URL 的旧部署只会接管尚未提交的工作。
+- 协调器使用 GPU_DISPATCH_URL 指定手机入口的 HTTPS 地址，路径为 /v1/gpu/start，GPU_DISPATCH_CA 指定校验服务器的公开 CA 文件。服务证书须有匹配的 SAN 和颁发机构密钥标识。换证时为叶证书设置 `authorityKeyIdentifier=keyid:always` 和 `subjectKeyIdentifier=hash`，对每个入口 IP 执行 `openssl verify -x509_strict -purpose sslserver -verify_ip "$IP" -CAfile "$GPU_DISPATCH_CA" "$ENTRY_CERT"`。域名入口改用 `-verify_hostname`。切换后还需从外部严格校验实际回调地址，避免浏览器能连接而 Kaggle 领取失败。私有脚本只附本批次随机领取票据和公开证书，不包含长期登录令牌或私钥。未配置该 URL 的旧部署只会接管尚未提交的工作。
 - 播放请求通过 POST /v1/jobs 提交。当前分 P 优先获得下一个 CPU 空位和空闲节点，已领取的分片继续完成，不撤销租约。播放中按任务号 GET 轮询不会反复提权。达到两条并行转录的上限时仍需等待空位。扫描器只读缓存，不会抢占播放任务。
 - 已发往 Kaggle 的私有脚本启动时先向服务端领取清单。播放接管与领取在同一 SQLite 库串行执行。先被 CPU 接管的任务不会进入 GPU 模型，空清单直接退出；先被 GPU 领取的批次不重复转录。已提交的远端作业仍可能排队和启动。遇到临时网络故障时重试领取，同批次再次请求返回同一清单。不能校验时停止执行，避免未授权或重复转录。
 - 上传和回收时均校验任务状态，CPU 已接管的条目不会被迟到的成功或失败回执覆盖。若整批启动后仍无法领取，检查入口证书、可达性与批次状态。勿在日志、仓库或报告中公开批次票据。

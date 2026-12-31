@@ -21,6 +21,7 @@ from pydantic import Field
 
 from .detection import (
     ANALYSIS_CONCURRENCY,
+    Adaption,
     InferaftCooldown,
     QiniuCooldown,
     Utterance,
@@ -57,6 +58,7 @@ def analyze(state, job, lines, end, done, realtime=False):
         getattr(state, "qiniu_cooldown", None),
         getattr(state, "inferaft_cooldown", None),
         realtime,
+        getattr(state, "adaption", None),
     )
     for ad in fresh:
         if not done and ad["endMs"] >= end - 2000:
@@ -139,10 +141,11 @@ def create_app(*, schedule=True):
     worker_key = os.environ["WORKER_TOKEN"]
     asr_only = os.environ.get("ASR_ONLY") == "1"
     key = "" if asr_only else os.environ["DEEPSEEK_API_KEY"].strip()
+    adaption_key = "" if asr_only else os.environ.get("ADAPTION_API_KEY", "").strip()
     inferaft_key = "" if asr_only else os.environ.get("INFERAFT_API_KEY", "").strip()
     qiniu_key = "" if asr_only else os.environ.get("QINIU_API_KEY", "").strip()
     credentials = {app_key, worker_key, key}
-    for name, token in (("Inferaft", inferaft_key), ("七牛云", qiniu_key)):
+    for name, token in (("Inferaft", inferaft_key), ("七牛云", qiniu_key), ("Adaption", adaption_key)):
         if token and (token in credentials or not re.fullmatch(r"[!-~]+", token)):
             raise ValueError(f"{name} 密钥格式无效或与其他凭证重复")
         credentials.add(token)
@@ -180,43 +183,48 @@ def create_app(*, schedule=True):
                         expire_at = time.monotonic() + 3600
                     if not tick(app.state, stage=stage):
                         stop.wait(0.5)
-                except Exception:
-                    log.exception("调度失败 stage=%s", stage)
+                except Exception as exc:
+                    error_name = getattr(exc, "sqlite_errorname", None)
+                    log.exception("调度失败 stage=%s sqlite=%s", stage, error_name)
                     stop.wait(3)
 
-        if schedule:
-            # 每个分析线程只在空闲时领取一个任务，不把后续批量任务预先排到播放请求前面。
-            stages = ["any"] if asr_only else ["media"] + ["analysis"] * ANALYSIS_CONCURRENCY
-            threads = [
-                threading.Thread(target=loop, args=(stage,), name=f"bss-{stage}-{i}", daemon=True)
-                for i, stage in enumerate(stages)
-            ]
-            for thread in threads:
-                thread.start()
-            log.info("协调调度启动 analysis_workers=%d", stages.count("analysis"))
-            if watch:
-                scanning = threading.Event()
-                scanning.set()
-                watcher = threading.Thread(
-                    target=run_watcher, args=(app.state.queue, stop, uid, session_file, scanning), daemon=True
-                )
-                dispatcher = threading.Thread(
-                    target=run_gpu, args=(app.state.queue, stop, owner, scanning), daemon=True
-                )
-                watcher.start()
-                dispatcher.start()
-        try:
-            yield
-        finally:
-            stop.set()
+        # 短连接全部关闭时 SQLite 会清理 WAL，其他账户的只读采集可能抢先重建辅助文件。
+        # 保持一个空闲连接，读一次库头后立即结束语句，不跨线程共享连接或持有读事务。
+        with app.state.queue.db() as keeper:
+            keeper.execute("PRAGMA schema_version").fetchone()
             if schedule:
-                # 停止领取新任务，等在途分析写回后再关闭共享 HTTP 客户端。
+                # 每个分析线程只在空闲时领取一个任务，不把后续批量任务预先排到播放请求前面。
+                stages = ["any"] if asr_only else ["media"] + ["analysis"] * ANALYSIS_CONCURRENCY
+                threads = [
+                    threading.Thread(target=loop, args=(stage,), name=f"bss-{stage}-{i}", daemon=True)
+                    for i, stage in enumerate(stages)
+                ]
                 for thread in threads:
-                    await asyncio.to_thread(thread.join)
+                    thread.start()
+                log.info("协调调度启动 analysis_workers=%d", stages.count("analysis"))
                 if watch:
-                    watcher.join(timeout=3)
-                    dispatcher.join(timeout=3)
-            app.state.http.close()
+                    scanning = threading.Event()
+                    scanning.set()
+                    watcher = threading.Thread(
+                        target=run_watcher, args=(app.state.queue, stop, uid, session_file, scanning), daemon=True
+                    )
+                    dispatcher = threading.Thread(
+                        target=run_gpu, args=(app.state.queue, stop, owner, scanning), daemon=True
+                    )
+                    watcher.start()
+                    dispatcher.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                if schedule:
+                    # 停止领取新任务，等在途分析写回后再关闭共享 HTTP 客户端。
+                    for thread in threads:
+                        await asyncio.to_thread(thread.join)
+                    if watch:
+                        watcher.join(timeout=3)
+                        dispatcher.join(timeout=3)
+                app.state.http.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     state = app.state
@@ -232,6 +240,7 @@ def create_app(*, schedule=True):
     state.model = os.environ.get("DEEPSEEK_MODEL", "deepseek-flash")
     # 两种模式不共享缓存，防止只转录任务被误判为无广告。
     db_path = os.environ.get("DB_PATH", "jobs.sqlite3")
+    state.adaption = Adaption(adaption_key, Path(db_path + ".adaption.limit")) if adaption_key else None
     state.inferaft_cooldown = InferaftCooldown(Path(db_path + ".inferaft.cooldown")) if inferaft_key else None
     state.qiniu_cooldown = QiniuCooldown(Path(db_path + ".qiniu.cooldown")) if qiniu_key else None
     state.queue = Queue(db_path + ".asr.sqlite3" if asr_only else db_path)

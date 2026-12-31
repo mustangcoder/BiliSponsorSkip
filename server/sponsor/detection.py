@@ -97,9 +97,135 @@ class _Cooldown:
                     log.warning("%s冷却时间仅在内存生效 type=%s", self.name, type(exc).__name__)
             log.warning(
                 "%s冷却 reason=%s http=%d seconds=%d until=%s",
-                self.name, reason, status, math.ceil(self.until - now),
+                self.name,
+                reason,
+                status,
+                math.ceil(self.until - now),
                 datetime.fromtimestamp(self.until, BEIJING).isoformat(timespec="seconds"),
             )
+
+
+class Adaption:
+    """两个分析线程共用滚动配额，批量最多使用其中的 80%。"""
+
+    def __init__(self, key: str, path: Path | None = None):
+        self.key = key
+        self.path = path
+        self.lock = Lock()
+        self.probing = False
+        self.until = self.live_until = 0.0
+        self.calls = []
+        if path is not None:
+            try:
+                data = json.loads(path.read_text())
+                calls = [(float(at), int(tokens), bool(live)) for at, tokens, live in data["calls"]]
+                self.until, self.live_until = float(data["until"]), float(data["live_until"])
+                self.calls = calls
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+                self.until = time.time() + 60
+                log.warning("读取 Adaption 限流记录失败，暂停 60 秒 type=%s", type(exc).__name__)
+
+    def _save(self):
+        if self.path is None:
+            return
+        tmp = self.path.with_suffix(".tmp")
+        try:
+            # 只保存时间、预留或实耗 token 数及实时标志，不记录密钥、视频或转录。
+            tmp.write_text(
+                json.dumps({"until": self.until, "live_until": self.live_until, "calls": self.calls})
+            )
+            tmp.replace(self.path)
+        except OSError as exc:
+            log.warning("Adaption 限流仅在内存生效 type=%s", type(exc).__name__)
+
+    def _reserve(self, estimate, realtime):
+        with self.lock:
+            now = time.time()
+            if self.probing or now < self.until or (realtime and now < self.live_until):
+                log.info("Adaption 冷却跳过 realtime=%s", realtime)
+                return None
+            self.calls = [item for item in self.calls if item[0] > now - 60]
+            batch = [n for _, n, live in self.calls if not live]
+            if (
+                len(self.calls) >= 25
+                or sum(n for _, n, _ in self.calls) + estimate > 250_000
+                or (not realtime and (len(batch) >= 20 or sum(batch) + estimate > 200_000))
+            ):
+                log.info("Adaption 本地配额不足，尝试下一接口 realtime=%s", realtime)
+                return None
+            probe = self.until > 0
+            self.probing = probe
+            entry = (now, estimate, realtime)
+            self.calls.append(entry)
+            self._save()
+            return entry, probe
+
+    def _finish(self, reservation, usage, error):
+        entry, probe = reservation
+        with self.lock:
+            now = time.time()
+            if probe:
+                self.probing = False
+                if self.until <= now:
+                    self.until = 0.0
+            # 并发时两次调用可能发生在同一时刻，按对象而非数值匹配预留。
+            actual = usage.get("total_tokens")
+            if type(actual) is int and actual > 0:
+                for i, item in enumerate(self.calls):
+                    if item is entry:
+                        self.calls[i] = (entry[0], actual, entry[2])
+                        break
+            if error is not None:
+                response = error.response if isinstance(error, httpx.HTTPStatusError) else None
+                status = response.status_code if response is not None else None
+                retry = (
+                    _retry_after(response.headers.get("Retry-After", "").strip(), now)
+                    if response is not None
+                    else 0
+                )
+                if entry[2] and isinstance(error, httpx.ReadTimeout):
+                    self.live_until = max(self.live_until, now + 60)
+                    until = self.live_until
+                else:
+                    delay = 3600 if status in (401, 402, 403) else 60 if status == 429 else 30
+                    self.until = max(self.until, now + delay, retry)
+                    until = self.until
+                log.warning(
+                    "Adaption 分析失败，尝试下一接口 type=%s http=%s cooldown_s=%d realtime=%s",
+                    type(error).__name__,
+                    status,
+                    math.ceil(until - now),
+                    entry[2],
+                )
+            self._save()
+
+    def attempt(self, client, lines, payload, timeout, realtime):
+        # 发出前以 UTF-8 字节数加消息开销和最大输出保守预留，收到 usage 后按实际用量修正。
+        estimate = sum(len(m["content"].encode()) for m in payload["messages"]) + 128 + payload["max_tokens"]
+        reservation = self._reserve(estimate, realtime)
+        if reservation is None:
+            return None
+        usage = {}
+        error = None
+        try:
+            content = _completion(
+                client,
+                "https://api.prod.adaptionlabs.ai/api/v1/chat/completions",
+                self.key,
+                {**payload, "model": "qwen4-35b-a3b", "reasoning_effort": "none", "store": False},
+                timeout,
+                usage=usage,
+            )
+            result = _segments(content, lines)
+            log.info("Adaption Qwen4 分析完成 segments=%d realtime=%s", len(result), realtime)
+            return result
+        except (httpx.HTTPError, ValueError) as exc:
+            error = exc
+            return None
+        finally:
+            self._finish(reservation, usage, error)
 
 
 class QiniuCooldown(_Cooldown):
@@ -234,6 +360,7 @@ def detect(
     qiniu_cooldown: QiniuCooldown | None = None,
     inferaft_cooldown: InferaftCooldown | None = None,
     realtime: bool = False,
+    adaption: Adaption | None = None,
 ) -> list[dict]:
     if not lines:
         return []
@@ -250,6 +377,11 @@ def detect(
         "max_tokens": 2048,
     }
     timeout = httpx.Timeout(5, connect=2) if realtime else httpx.Timeout(20, connect=5)
+    if adaption is not None:
+        result = adaption.attempt(client, lines, payload, timeout, realtime)
+        if result is not None:
+            return result
+
     if inferaft_key:
         primary = inferaft_cooldown or _inferaft_cooldown
         try:
@@ -319,7 +451,7 @@ def _try_qiniu(client, lines, key, payload, cooldown, timeout):
     return result
 
 
-def _completion(client, url, key, payload, timeout, *, cooldown=None):
+def _completion(client, url, key, payload, timeout, *, cooldown=None, usage=None):
     start = time.monotonic()
     response = None
     try:
@@ -347,6 +479,8 @@ def _completion(client, url, key, payload, timeout, *, cooldown=None):
         if cooldown and isinstance(data, dict):
             cooldown.observe(response)
         raise ValueError("模型响应异常")
+    if usage is not None and isinstance(data.get("usage"), dict):
+        usage.update(data["usage"])
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ValueError("模型缺少有效选项")
