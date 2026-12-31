@@ -59,7 +59,10 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (!lifecycleCallbacksRegistered.compareAndSet(false, true)) return
-                        registerActivityLifecycleCallbacks(param.args[0] as Application, uiLifecycle)
+                        val app = param.args[0] as Application
+                        runCatching { ExitDiagnostics.install(app) }
+                            .onFailure { Log.e("退出诊断初始化失败", it) }
+                        registerActivityLifecycleCallbacks(app, uiLifecycle)
                     }
                 },
             )
@@ -238,6 +241,9 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
             AnalyticsBlockingHook(settings, lpparam.classLoader).install()
         }.onFailure { Log.e("failed to install analytics blocking hooks", it) }
 
+        val playerHook = PlayerHook(lpparam.classLoader, controller, dexScanner, dexMethodCache)
+        uiLifecycle.playerHook = playerHook
+        controller.addUiStateListener(playerHook::refreshPolling)
         Thread({
             try {
                 runCatching { playerNotice.install() }
@@ -246,12 +252,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
                         health.markFailed(HookHealthItem.PLAYER_NOTICE_BRIDGE, it.shortDescription())
                     }
                 runCatching {
-                    PlayerHook(
-                        lpparam.classLoader,
-                        controller,
-                        dexScanner,
-                        dexMethodCache,
-                    ).install()
+                    playerHook.install()
                 }.onFailure {
                     controller.reportPlayerFailure("Hook 安装", it)
                     health.failPending("播放器 Hook 安装失败：${it.shortDescription()}")
@@ -371,6 +372,9 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         var diagnostics: DiagnosticOverlay? = null
 
         @Volatile
+        var playerHook: PlayerHook? = null
+
+        @Volatile
         private var identityHook: VideoIdentityHook? = null
 
         fun attachIdentity(identityHook: VideoIdentityHook) {
@@ -407,6 +411,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
 
         fun onActivityResumed(activity: Activity) {
+            playerHook?.onActivityResumed(activity)
             if (DiagnosticOverlay.supports(activity.javaClass.name)) diagnostics?.onActivityResumed(activity)
             identityHook?.onActivityResumed(activity)
             playerUi?.onActivityResumed(activity)
@@ -417,6 +422,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
 
         fun onActivityPaused(activity: Activity) {
+            playerHook?.onActivityPaused(activity)
             diagnostics?.onActivityPaused(activity)
             identityHook?.onActivityPaused(activity)
             playerUi?.onActivityPaused(activity)
@@ -427,6 +433,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
 
         fun onActivityDestroyed(activity: Activity) {
+            playerHook?.onActivityPaused(activity)
             diagnostics?.onActivityPaused(activity)
             identityHook?.onActivityDestroyed(activity)
             playerUi?.onActivityDestroyed(activity)

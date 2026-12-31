@@ -1,5 +1,6 @@
 package com.retrsoft.bilisponsorskip
 
+import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -35,7 +36,12 @@ internal class PlayerHook(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pollTarget = AtomicReference<PollTarget?>()
-    private val pollStarted = AtomicBoolean(false)
+    private val pollScheduled = AtomicBoolean(false)
+    @Volatile private var foreground = WeakReference<Activity>(null)
+    @Volatile private var lastHostPosition = -1L
+    private var pollingPlayer: Any? = null
+    private var durationVideo: SkipController.VideoKey? = null
+    private var durationReadAt = -1L
     private val firstPositionLogged = AtomicBoolean(false)
     private val lastBoundIdentity = AtomicInteger(0)
 
@@ -116,7 +122,10 @@ internal class PlayerHook(
         positionMethods.forEach { positionMethod ->
             XposedBridge.hookMethod(positionMethod, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    // 反射补查也会经过同一个 Hook，不能再次绑定并重复分发。
+                    if (Looper.myLooper() === Looper.getMainLooper() && pollingPlayer === param.thisObject) return
                     val position = (param.result as? Number)?.toInt() ?: return
+                    if (position >= 0) lastHostPosition = SystemClock.uptimeMillis()
                     bindAndPoll(param.thisObject, seekMethod, positionMethod, durationMethods.firstOrNull())
                     if (firstPositionLogged.compareAndSet(false, true)) {
                         Log.d("first player position received: $position ms")
@@ -300,6 +309,10 @@ internal class PlayerHook(
         positionMethod: Method,
         durationMethod: Method?,
     ) {
+        val current = pollTarget.get()
+        if (current?.player?.get() === player && current.positionMethod == positionMethod &&
+            current.durationMethod == durationMethod
+        ) return
         controller.bindPlayer(player, seekMethod, positionMethod)
         pollTarget.set(PollTarget(WeakReference(player), positionMethod, durationMethod))
         val identity = System.identityHashCode(player)
@@ -309,29 +322,76 @@ internal class PlayerHook(
                     "${positionMethod.declaringClass.name}.${positionMethod.name}",
             )
         }
-        if (pollStarted.compareAndSet(false, true)) mainHandler.post(pollRunnable)
+        if (foreground.get() != null && controller.canPollPlayer() && pollScheduled.compareAndSet(false, true)) {
+            mainHandler.post(pollRunnable)
+        }
+    }
+
+    fun onActivityResumed(activity: Activity) {
+        if (cache.pink925 && !DiagnosticOverlay.supports(activity.javaClass.name)) {
+            foreground.clear()
+        } else {
+            foreground = WeakReference(activity)
+        }
+        refreshPolling()
+    }
+
+    fun onActivityPaused(activity: Activity) {
+        if (foreground.get() !== activity) return
+        foreground.clear()
+        refreshPolling()
+    }
+
+    fun refreshPolling() {
+        if (foreground.get() == null || !controller.canPollPlayer() || pollTarget.get()?.player?.get() == null) {
+            mainHandler.removeCallbacks(pollRunnable)
+            pollScheduled.set(false)
+            durationVideo = null
+        } else if (pollScheduled.compareAndSet(false, true)) {
+            mainHandler.post(pollRunnable)
+        }
     }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
-            val target = pollTarget.get()
-            val player = target?.player?.get()
-            if (target != null && player != null) {
-                runCatching {
+            pollScheduled.set(false)
+            val target = pollTarget.get() ?: return
+            val player = target.player.get() ?: return
+            val activity = foreground.get() ?: return
+            val video = controller.currentVideo() ?: return
+            if (!controller.canPollPlayer() || activity.isFinishing || activity.isDestroyed) return
+            val now = SystemClock.uptimeMillis()
+            pollingPlayer = player
+            try {
+                if (durationVideo != video || now - durationReadAt >= 10_000L) {
                     val duration = (target.durationMethod?.invokeUnwrapped(player) as? Number)?.toInt()
-                    if (duration != null) controller.updateDuration(duration)
-                    val position = (target.positionMethod.invokeUnwrapped(player) as? Number)?.toInt()
-                    if (position != null) controller.onPosition(position)
-                }.onFailure { error ->
-                    controller.reportPlayerFailure(
-                        stage = "播放进度",
-                        error = error,
-                        detail = "${target.positionMethod.declaringClass.name}.${target.positionMethod.name}()",
-                    )
-                    pollTarget.compareAndSet(target, null)
+                    if (duration != null && duration > 0) {
+                        durationVideo = video
+                        durationReadAt = now
+                        controller.updateDuration(duration)
+                    }
                 }
+                // 宿主主动上报进度时无需重复读取。暂停或离开页面只停止补查。
+                if (lastHostPosition < 0L || now - lastHostPosition >= 1000L) {
+                    val position = (target.positionMethod.invokeUnwrapped(player) as? Number)?.toInt()
+                    if (position != null && pollTarget.get() === target && controller.currentVideo() == video) {
+                        controller.onPosition(position)
+                    }
+                }
+            } catch (error: Throwable) {
+                pollTarget.compareAndSet(target, null)
+                controller.reportPlayerFailure(
+                    stage = "播放进度",
+                    error = error,
+                    detail = "${target.positionMethod.declaringClass.name}.${target.positionMethod.name}()",
+                )
+                return
+            } finally {
+                pollingPlayer = null
             }
-            mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+            if (foreground.get() === activity && controller.canPollPlayer() && pollScheduled.compareAndSet(false, true)) {
+                mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+            }
         }
     }
 

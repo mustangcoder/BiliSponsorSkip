@@ -46,6 +46,10 @@ internal class SkipController(
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "BiliSponsorSkip-network").apply { isDaemon = true }
     }
+    // 统计按发生顺序串行落盘，避免播放器主线程等待 commit 或被网络重试阻塞。
+    private val statsExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "BiliSponsorSkip-stats").apply { isDaemon = true }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeVideo = AtomicReference<VideoKey?>()
     private val ai = AiFeed(
@@ -232,6 +236,10 @@ internal class SkipController(
     }
 
     fun currentVideo(): VideoKey? = activeVideo.get()
+
+    fun hideDetailBanner(): Boolean = settings.current.let { effectiveHideDetailAdBanner(it.enabled, it.hideDetailAdBanner) }
+
+    fun canPollPlayer(): Boolean = activeVideo.get() != null && settings.current.enabled
 
     // 只读内存中的播放和请求状态，不主动读取播放器或触发社区、AI 请求。
     fun diagnosis(): PlaybackStatus {
@@ -945,12 +953,19 @@ internal class SkipController(
 
     private fun recordLocalSkip(savedDurationMs: Int) {
         if (savedDurationMs <= 0) return
-        val snapshot = localStatsStore.record(savedDurationMs.toLong()) ?: return
-        sendLocalStatsSnapshot(snapshot)
+        statsExecutor.execute {
+            runCatching {
+                localStatsStore.record(savedDurationMs.toLong())?.let(::sendLocalStatsSnapshot)
+            }.onFailure { Log.e("保存跳过统计失败", it) }
+        }
     }
 
     fun syncLocalStats() {
-        localStatsStore.currentSnapshot()?.let(::sendLocalStatsSnapshot)
+        statsExecutor.execute {
+            runCatching {
+                localStatsStore.currentSnapshot()?.let(::sendLocalStatsSnapshot)
+            }.onFailure { Log.e("同步跳过统计失败", it) }
+        }
     }
 
     private fun sendLocalStatsSnapshot(snapshot: LocalSkipStatsSnapshot) {

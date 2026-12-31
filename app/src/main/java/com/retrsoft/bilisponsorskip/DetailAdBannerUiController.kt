@@ -27,6 +27,14 @@ internal class DetailAdBannerUiController(
     private var observedDecor: WeakReference<View>? = null
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var renderScheduled = false
+    private var cachedSlot = WeakReference<ViewGroup>(null)
+    private var slotId = 0
+    private var frameId = 0
+    private var buttonId = 0
+    private val refreshBanner = Runnable {
+        renderScheduled = false
+        runCatching(::render).onFailure { Log.e("failed to update detail ad banner", it) }
+    }
 
     fun start() {
         controller.addUiStateListener(::requestRender)
@@ -34,6 +42,7 @@ internal class DetailAdBannerUiController(
     }
 
     fun onActivityResumed(activity: Activity) {
+        if (resumedActivity?.get() === activity) return
         if (activity.javaClass.name !in TARGET_ACTIVITY_CLASSES) {
             resumedActivity = null
             stopObservingLayout()
@@ -60,15 +69,12 @@ internal class DetailAdBannerUiController(
     private fun requestRender() {
         if (renderScheduled || resumedActivity?.get() == null) return
         renderScheduled = true
-        mainHandler.postDelayed({
-            renderScheduled = false
-            runCatching(::render).onFailure { Log.e("failed to update detail ad banner", it) }
-        }, RENDER_DELAY_MS)
+        mainHandler.postDelayed(refreshBanner, RENDER_DELAY_MS)
     }
 
     private fun render() {
         val activity = resumedActivity?.get() ?: return
-        val enabled = controller.uiSnapshot().hideDetailAdBanner
+        val enabled = controller.hideDetailBanner()
         if (!enabled) {
             restoreAll()
             return
@@ -94,12 +100,15 @@ internal class DetailAdBannerUiController(
 
     private fun findBannerContainer(decor: ViewGroup, activity: Activity): ViewGroup? {
         // 先限定在播放器下方，避免把推荐列表、简介或评论中的按钮当作横幅。
-        val slotId = activity.resources.getIdentifier(UNDER_PLAYER_CONTAINER_RESOURCE, "id", activity.packageName)
-        val slot = if (slotId != 0) decor.findViewById<View>(slotId) as? ViewGroup else null
+        val slot = cachedSlot.get()?.takeIf { it.isAttachedToWindow && it.rootView === decor }
+            ?: if (slotId != 0) (decor.findViewById<View>(slotId) as? ViewGroup)?.also {
+                cachedSlot = WeakReference(it)
+            } else null
+        // 9.25 的广告位存在固定 ID。未装载时等待下一次布局，不递归扫描评论和推荐区。
+        if (slotId != 0 && slot == null) return null
         val root = slot ?: decor
-        val knownFrame = findViewGroupByResource(root, AD_FRAME_RESOURCE)
+        val knownFrame = if (frameId == 0) null else root.findViewById<View>(frameId) as? ViewGroup
         if (knownFrame != null) {
-            val buttonId = activity.resources.getIdentifier(AD_BUTTON_RESOURCE, "id", activity.packageName)
             val hasAdButton = buttonId != 0 && knownFrame.findViewById<View>(buttonId) != null
             if (isKnownDetailAdFrame(
                     resourceName(knownFrame),
@@ -145,15 +154,6 @@ internal class DetailAdBannerUiController(
         return ScanResult(hasAdLabel, hasDetailAction, candidate)
     }
 
-    private fun findViewGroupByResource(root: View, resource: String): ViewGroup? {
-        if (root is ViewGroup && resourceName(root) == resource) return root
-        if (root !is ViewGroup) return null
-        for (index in 0 until root.childCount) {
-            findViewGroupByResource(root.getChildAt(index), resource)?.let { return it }
-        }
-        return null
-    }
-
     private fun resourceName(view: View): String {
         if (view.id == View.NO_ID) return ""
         return runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
@@ -187,6 +187,9 @@ internal class DetailAdBannerUiController(
         val decor = activity.window?.decorView ?: return
         if (observedDecor?.get() === decor) return
         stopObservingLayout()
+        slotId = activity.resources.getIdentifier(UNDER_PLAYER_CONTAINER_RESOURCE, "id", activity.packageName)
+        frameId = activity.resources.getIdentifier(AD_FRAME_RESOURCE, "id", activity.packageName)
+        buttonId = activity.resources.getIdentifier(AD_BUTTON_RESOURCE, "id", activity.packageName)
         val listener = ViewTreeObserver.OnGlobalLayoutListener(::requestRender)
         decor.viewTreeObserver.addOnGlobalLayoutListener(listener)
         observedDecor = WeakReference(decor)
@@ -194,6 +197,9 @@ internal class DetailAdBannerUiController(
     }
 
     private fun stopObservingLayout() {
+        mainHandler.removeCallbacks(refreshBanner)
+        renderScheduled = false
+        cachedSlot.clear()
         val decor = observedDecor?.get()
         val listener = globalLayoutListener
         if (decor != null && listener != null && decor.viewTreeObserver.isAlive) {
@@ -206,7 +212,7 @@ internal class DetailAdBannerUiController(
     private fun Activity.dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private companion object {
-        const val RENDER_DELAY_MS = 250L
+        const val RENDER_DELAY_MS = 500L
         const val MAX_BANNER_HEIGHT_DP = 180
         const val MIN_WIDTH_RATIO = 0.8f
         val TARGET_ACTIVITY_CLASSES = setOf(

@@ -15,6 +15,7 @@ internal fun readBottomTabIdentity(
         tabId = field("a") as? String,
         uri = field("d") as? String,
         publishType = field("k") == true,
+        label = field("b") as? String,
     )
 }
 
@@ -56,7 +57,7 @@ internal class BottomMallTabHook(
                         }
                         if (filtered.isEmpty() || filtered.size == tabs.size || !method.returnType.isInstance(filtered)) return
                         param.result = filtered
-                        Log.d("bottom tabs filtered: provider=$name; removed=${tabs.size - filtered.size}; remaining=${filtered.size}")
+                        Log.d("bottom tabs filtered: provider=$name; mall=${current.hideBottomMallTab}; removed=${tabs.size - filtered.size}; remaining=${filtered.size}")
                     }
                 })
                 hookCount++

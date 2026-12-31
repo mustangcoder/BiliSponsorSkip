@@ -470,6 +470,10 @@ private class EmbeddedSettingsDialog(
         body.addView(section("使用说明"))
         body.addView(info("修改设置后重新打开视频即可生效。LSPosed 中需启用模块并勾选对应的 B 站客户端。"))
 
+        body.addView(actionRow("退出诊断", "查看最近退出原因和异常位置，仅保存在本机") {
+            ExitDiagnostics.show(activity)
+        })
+
         body.addView(section("关于"))
         val versionRow = actionRow("版本", moduleVersionName()) {
             openLink(UpdateChecker.LATEST_RELEASE_PAGE_URL)

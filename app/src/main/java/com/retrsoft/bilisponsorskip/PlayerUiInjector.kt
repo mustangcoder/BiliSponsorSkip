@@ -11,6 +11,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.Editable
@@ -80,6 +81,9 @@ internal class PlayerUiInjector(
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var immediateRenderScheduled = false
     private var layoutRenderPending = false
+    private var cachedViews = WeakReference<List<View>>(null)
+    private var scannedVideo: SkipController.VideoKey? = null
+    private var nextScanAt = 0L
     private var suppressExpandableTitleHook = false
     private var hostTitleUpdateDepth = 0
 
@@ -94,7 +98,6 @@ internal class PlayerUiInjector(
 
     private val immediateRenderRunnable = Runnable {
         immediateRenderScheduled = false
-        layoutRenderPending = false
         renderSafely()
     }
 
@@ -104,7 +107,6 @@ internal class PlayerUiInjector(
 
     private fun requestImmediateRender() {
         if (immediateRenderScheduled) return
-        if (layoutRenderPending) mainHandler.removeCallbacks(immediateRenderRunnable)
         immediateRenderScheduled = true
         mainHandler.post(immediateRenderRunnable)
     }
@@ -176,7 +178,15 @@ internal class PlayerUiInjector(
         }
 
         val decor = activity.window?.decorView ?: return
-        val views = findAllViews(decor)
+        // 同一帧附近的标题、进度和 AI 回执可复用一次遍历。布局变化仍会触发末次重扫。
+        val now = SystemClock.uptimeMillis()
+        val views = cachedViews.get()?.takeIf {
+            now < nextScanAt && scannedVideo == snapshot.video && it.firstOrNull() === decor
+        } ?: findAllViews(decor).also {
+            cachedViews = WeakReference(it)
+            scannedVideo = snapshot.video
+            nextScanAt = now + 600L
+        }
         if (snapshot.showTitleLabel) renderTitleLabel(activity, snapshot, views) else clearTitleLabels()
         if (showProgress) {
             renderProgressMarkers(activity, snapshot, views)
@@ -735,6 +745,7 @@ internal class PlayerUiInjector(
     }
 
     fun onActivityResumed(activity: Activity) {
+        if (resumedActivity?.get() === activity) return
         resumedActivity = WeakReference(activity)
         observeLayout(activity)
         requestImmediateRender()
@@ -758,14 +769,25 @@ internal class PlayerUiInjector(
         }
     }
 
+    private val layoutRenderRunnable = object : Runnable {
+        override fun run() {
+            if (resumedActivity?.get() != null && nextScanAt > SystemClock.uptimeMillis()) {
+                mainHandler.postAtTime(this, nextScanAt)
+                return
+            }
+            layoutRenderPending = false
+            renderSafely()
+        }
+    }
+
     private fun observeLayout(activity: Activity) {
         val decor = activity.window?.decorView ?: return
         if (observedDecor?.get() === decor) return
         stopObservingLayout()
         val listener = ViewTreeObserver.OnGlobalLayoutListener {
-            if (immediateRenderScheduled || layoutRenderPending) return@OnGlobalLayoutListener
+            if (layoutRenderPending) return@OnGlobalLayoutListener
             layoutRenderPending = true
-            mainHandler.postDelayed(immediateRenderRunnable, 100L)
+            mainHandler.postAtTime(layoutRenderRunnable, max(nextScanAt, SystemClock.uptimeMillis() + 250L))
         }
         decor.viewTreeObserver.addOnGlobalLayoutListener(listener)
         observedDecor = WeakReference(decor)
@@ -773,6 +795,13 @@ internal class PlayerUiInjector(
     }
 
     private fun stopObservingLayout() {
+        mainHandler.removeCallbacks(immediateRenderRunnable)
+        mainHandler.removeCallbacks(layoutRenderRunnable)
+        immediateRenderScheduled = false
+        layoutRenderPending = false
+        cachedViews.clear()
+        scannedVideo = null
+        nextScanAt = 0L
         val decor = observedDecor?.get()
         val listener = globalLayoutListener
         if (decor != null && listener != null && decor.viewTreeObserver.isAlive) {
