@@ -105,6 +105,12 @@
 > [!NOTE]
 > DexKit 的 native library 必须在 APK 中保持未压缩和页对齐，供 LSPosed 模块 ClassLoader 直接加载。请勿将 `jniLibs.useLegacyPackaging` 改回 `true`。
 
+## AI 广告识别架构
+
+手机和电视根据近期请求的耗时与失败记录选择线路。三条线路共用一个任务库，切换线路时继续查询原任务。经 Altare 转发的请求由客户端加密，在 ColoCrossing 设备入口解密。
+
+[查看架构图](docs/architecture/BiliSponsorSkip-architecture.png) · [矢量图](docs/architecture/BiliSponsorSkip-architecture.svg) · [PDF](docs/architecture/BiliSponsorSkip-architecture.pdf) · [draw.io 源文件](docs/architecture/BiliSponsorSkip-architecture.drawio)
+
 ## 兼容性
 
 | 项目 | 要求或状态 |

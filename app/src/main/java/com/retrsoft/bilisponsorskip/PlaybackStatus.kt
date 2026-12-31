@@ -35,6 +35,7 @@ internal fun failureLabel(error: Throwable?): String = when (error) {
     }
     is TaskFailure -> error.reason
     is UnknownHostException -> "域名解析失败"
+    is RelayUnavailable -> "中转不可用"
     is AiConnectTimeout -> "连接超时"
     is SocketTimeoutException -> "读取超时"
     is ConnectException -> "无法连接"
@@ -60,6 +61,7 @@ internal data class PlaybackStatus(
     val ai: String,
     val skip: String,
     val backup: Boolean = false,
+    val line: String = "",
 )
 
 // 常驻一行只展示当前结果。完整视频标识、播放进度和重试信息留在详情里。
@@ -83,5 +85,11 @@ internal fun PlaybackStatus.brief(): String {
         status.contains("等待播放进度") -> "等待播放"
         else -> status.removePrefix("未提交 · ")
     }
-    return if (backup) "AI 备 · $message" else "AI · $message"
+    val prefix = when (line) {
+        "Altare" -> "AI A"
+        "ColoCrossing" -> "AI C"
+        "RackNerd" -> "AI R"
+        else -> if (backup) "AI 备" else "AI"
+    }
+    return "$prefix · $message"
 }

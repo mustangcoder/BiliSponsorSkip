@@ -101,29 +101,85 @@ private val personalTls by lazy {
     SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }.socketFactory
 }
 
-// 只给内置入口选路。保留原始配置和任务号，串行重试，不并发提交。
-internal class AiRoutes(private val primary: String, private val backup: String) {
-    @Volatile
-    private var backupUntil = 0L
+// 只对个人版内置服务选路。用实际请求更新评分，不额外探测或并行提交。
+internal class AiRoutes(
+    private val primary: String,
+    private val backup: String,
+    private val edge: String = "",
+) {
+    private class Line(val url: String, val initialMs: Double) {
+        var averageMs: Double? = null
+        var recentFailure = 0.0
+        var updated = 0L
+        var blockedUntil = 0L
 
-    fun select(config: AiConfig, now: Long = System.nanoTime() / 1_000_000): AiConfig =
-        if (config.url == primary && backup.isNotEmpty() && now < backupUntil) config.copy(url = backup)
-        else config
-
-    fun failed(attempt: AiConfig, error: Throwable?, now: Long = System.nanoTime() / 1_000_000): Boolean {
-        if (backup.isEmpty()) return false
-        if (error !is SocketTimeoutException && error !is SocketException &&
-            error !is UnknownHostException && error !is EOFException) return false
-        backupUntil = when (attempt.url) {
-            primary -> now + 5 * 60_000L
-            backup -> 0L
-            else -> return false
+        fun score(now: Long): Double {
+            if (now - updated >= 600_000L) return initialMs
+            return (averageMs ?: initialMs) + recentFailure * 3000
         }
+    }
+
+    private val lines = listOf(Line(edge, 600.0), Line(primary, 1200.0), Line(backup, 1400.0))
+        .filter { it.url.isNotEmpty() }
+
+    private var observations = 0
+
+    @Synchronized
+    fun select(config: AiConfig, now: Long = System.nanoTime() / 1_000_000): AiConfig {
+        if (config.url != primary || lines.size < 2) return config
+        val ready = lines.filter { now >= it.blockedUntil }
+        // 每 12 次成功请求，借一次正常请求复测最久未用的健康线路，不额外提交。
+        if (edge.isNotEmpty() && observations >= 12 && ready.size > 1) {
+            observations = 0
+            val sample = ready.minBy { it.updated }
+            return config.copy(url = sample.url)
+        }
+        val best = ready.minByOrNull { it.score(now) } ?: lines.minBy { it.blockedUntil }
+        return if (best.url == primary) config else config.copy(url = best.url)
+    }
+
+    @Synchronized
+    fun success(attempt: AiConfig, elapsedMs: Long, now: Long = System.nanoTime() / 1_000_000) {
+        val line = lines.find { it.url == attempt.url } ?: return
+        if (edge.isEmpty()) return
+        observations++
+        val sample = elapsedMs.coerceIn(1L, 12_000L).toDouble()
+        val prior = line.averageMs
+        line.averageMs = if (prior == null || now - line.updated >= 600_000L) sample else prior * 0.65 + sample * 0.35
+        line.recentFailure = if (now - line.updated >= 600_000L) 0.0 else line.recentFailure * 0.65
+        line.updated = now
+        line.blockedUntil = 0
+    }
+
+    @Synchronized
+    fun failed(attempt: AiConfig, error: Throwable?, now: Long = System.nanoTime() / 1_000_000): Boolean {
+        if (lines.size < 2) return false
+        if (error !is SocketTimeoutException && error !is SocketException &&
+            error !is UnknownHostException && error !is EOFException && error !is RelayUnavailable) return false
+        val line = lines.find { it.url == attempt.url } ?: return false
+        // 双线路旧配置保留原来的五分钟回切规则。
+        if (edge.isNotEmpty()) {
+            observations = 0
+            if (now - line.updated >= 600_000L) line.averageMs = null
+            line.recentFailure = if (now - line.updated >= 600_000L) 0.35 else line.recentFailure * 0.65 + 0.35
+            line.updated = now
+        }
+        line.blockedUntil = now + 300_000L
         return true
+    }
+
+    fun label(url: String): String = when (url) {
+        edge -> "Altare"
+        primary -> "ColoCrossing"
+        backup -> "RackNerd"
+        else -> ""
     }
 }
 
-private val personalRoutes = AiRoutes(BuildConfig.AI_URL, BuildConfig.AI_BACKUP_URL)
+internal class RelayUnavailable : IOException()
+
+private val pairRoutes = AiRoutes(BuildConfig.AI_URL, BuildConfig.AI_BACKUP_URL)
+private val personalRoutes = AiRoutes(BuildConfig.AI_URL, BuildConfig.AI_BACKUP_URL, BuildConfig.AI_EDGE_URL)
 
 private const val AI_CONNECT_TIMEOUT = 12_000
 
@@ -141,13 +197,13 @@ private fun AiConfig.connect(path: String): HttpsURLConnection {
 
 internal fun pairDevice(config: AiConfig): Int {
     require(config.url == BuildConfig.AI_URL && BuildConfig.AI_INVITE.isNotBlank())
-    val route = personalRoutes.select(config)
+    val route = pairRoutes.select(config)
     return try {
         pairOnce(route)
     } catch (e: IOException) {
-        if (!personalRoutes.failed(route, e)) throw e
+        if (!pairRoutes.failed(route, e)) throw e
         // 配对复用同一设备令牌。收到明确的 HTTP 拒绝时不换线。
-        pairOnce(personalRoutes.select(config))
+        pairOnce(pairRoutes.select(config))
     }
 }
 
@@ -169,23 +225,27 @@ private fun pairOnce(config: AiConfig): Int {
 
 internal fun requestAi(config: AiConfig, key: SkipController.VideoKey, job: String?): AiJob {
     val payload = if (job == null) PlaybackInfo.payload(key.bvid, key.cid).toString().toByteArray() else null
-    val connection = config.connect("/v1/jobs" + (job?.let { "/$it" } ?: ""))
-    val raw = connection.exchangeAi(payload)
+    val raw = if (config.url.isNotEmpty() && config.url == BuildConfig.AI_EDGE_URL) {
+        config.relay(job, payload)
+    } else {
+        config.connect("/v1/jobs" + (job?.let { "/$it" } ?: "")).exchangeAi(payload)
+    }
     return parseAiJob(raw, key).also { require(job == null || it.id == job) }
 }
 
 internal class AiConnectTimeout : SocketTimeoutException()
 
-internal fun HttpURLConnection.exchangeAi(payload: ByteArray?): String {
+internal fun HttpURLConnection.exchangeAi(payload: ByteArray?, envelope: Boolean = false): String {
     var connected = false
     try {
         connectTimeout = AI_CONNECT_TIMEOUT
         readTimeout = 40_000
-        setRequestProperty("Accept", "application/json")
+        val media = if (envelope) "application/jose" else "application/json"
+        setRequestProperty("Accept", media)
         if (payload != null) {
             requestMethod = "POST"
             doOutput = true
-            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Content-Type", media)
             setFixedLengthStreamingMode(payload.size)
         }
         // 在写入请求前显式建立 HTTPS 连接，握手阶段超时也归为连接超时。
@@ -200,7 +260,7 @@ internal fun HttpURLConnection.exchangeAi(payload: ByteArray?): String {
                 while (true) {
                     val n = reader.read(buf)
                     if (n < 0) break
-                    require(length + n <= 64 * 1024)
+                    require(length + n <= (if (envelope) 128 else 64) * 1024)
                     append(buf, 0, n)
                 }
             }
@@ -234,13 +294,14 @@ internal class AiFeed(
 
     private var current: Session? = null
     @Volatile
-    var usingBackup = false
+    var lineName = ""
         private set
+    val usingBackup: Boolean get() = lineName == "RackNerd" || lineName == "Altare"
 
     @Synchronized
     fun clear() {
         current = null
-        usingBackup = false
+        lineName = ""
     }
 
     @Synchronized
@@ -259,7 +320,7 @@ internal class AiFeed(
         val session = current?.takeIf { it.key == key && it.config == config }
             ?: Session(key, config).also {
                 current = it
-                usingBackup = false
+                lineName = ""
             }
         if (session.job?.finished == true || now < session.nextAt) return
         val queuedAt = System.nanoTime()
@@ -271,10 +332,12 @@ internal class AiFeed(
             val route = routes.select(config)
             synchronized(this) {
                 if (current !== session) return@execute
-                usingBackup = route.url != config.url
+                lineName = routes.label(route.url)
                 session.diagnostic = session.retrying ?: if (job == null) "正在提交" else "查询中 · ${job.summary()}"
             }
+            val started = System.nanoTime()
             val result = runCatching { request(route, key, job?.id) }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
             val changed = synchronized(this) {
                 if (current !== session) return@execute
                 val previous = session.job?.segments.orEmpty()
@@ -295,6 +358,7 @@ internal class AiFeed(
                     val retry = if (delaySeconds == 0) "重试结束" else "${delaySeconds} 秒后重试"
                     session.diagnostic = "$action 失败 · $reason · $retry"
                 } else {
+                    routes.success(route, elapsedMs)
                     session.failures = 0
                     session.retrying = null
                     session.job = received

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Response
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from sponsor.queue import GpuStart, VideoMetadata
 
@@ -21,7 +21,7 @@ class Video(VideoMetadata):
     cid: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
 
 
-def create_mobile(upstream, binding, invite_hash, tv_invite_hash=""):
+def create_mobile(upstream, binding, invite_hash, tv_invite_hash="", edge_key=None):
     guard = threading.Lock()
     if not re.fullmatch("[a-f0-9]{64}", invite_hash):
         raise ValueError("配对配置无效")
@@ -106,6 +106,26 @@ def create_mobile(upstream, binding, invite_hash, tv_invite_hash=""):
             raise HTTPException(404)
         return forward("/v1/jobs/" + job)
 
+    if edge_key:
+        from sponsor.envelope import install_edge
+
+        def dispatch(data):
+            token, device = data.get("token"), data.get("device")
+            if not isinstance(token, str) or device not in ("", "tv"):
+                raise HTTPException(401)
+            auth = "Bearer " + token
+            if "job" in data:
+                if not isinstance(data["job"], str) or "video" in data:
+                    raise HTTPException(422)
+                return get_job(data["job"], auth, device)
+            try:
+                video = Video.model_validate(data.get("video"))
+            except ValidationError:
+                raise HTTPException(422) from None
+            return submit(video, auth, device)
+
+        install_edge(app, edge_key, dispatch)
+
     return app
 
 
@@ -124,4 +144,5 @@ def create_app():
         Path(os.environ["STATE_DIRECTORY"]) / "device",
         os.environ["ENROLL_HASH"],
         os.environ.get("TV_ENROLL_HASH", ""),
+        Path(os.environ["EDGE_PRIVATE_KEY"]) if os.environ.get("EDGE_PRIVATE_KEY") else None,
     )

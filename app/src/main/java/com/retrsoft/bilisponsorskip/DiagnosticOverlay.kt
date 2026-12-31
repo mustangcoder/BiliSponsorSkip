@@ -143,8 +143,9 @@ internal class StatusPanel(
         }
         if (!full && !changed && label.text.toString() == brief && label.currentTextColor == accent) return
         if (full) {
-            val out = SpannableStringBuilder(if (data.backup) "AI 备用 · " else "AI · ").append(data.ai)
+            val out = SpannableStringBuilder("AI · ").append(data.ai)
             out.setSpan(ForegroundColorSpan(accent), 0, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (data.line.isNotEmpty()) out.append("\n线路 · ").append(data.line)
             out.append("\n").append(data.player).append(" · ").append(data.skip)
             out.append("\n社区 · ").append(data.community)
             data.video?.let { out.append("\n${it.bvid} · CID ${it.cid}") }

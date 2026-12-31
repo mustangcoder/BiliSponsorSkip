@@ -175,4 +175,84 @@ class AiRetryTest {
         assertEquals(listOf(config.url, "https://backup.example", config.url), calls)
         assertFalse(feed.usingBackup)
     }
+
+    private val edge = "https://alt.example"
+    private val rack = "https://backup.example"
+
+    @Test fun threeRoutesPreferFastReliableEntriesAndIsolateCustomServices() {
+        val routes = AiRoutes(config.url, rack, edge)
+        val custom = config.copy(url = "https://custom.example")
+        assertEquals(custom, routes.select(custom, 0))
+        assertEquals(edge, routes.select(config, 0).url)
+        val alt = config.copy(url = edge)
+        routes.success(alt, 2200, 5)
+        assertEquals(config, routes.select(config, 6))
+        routes.success(config, 1850, 7)
+        assertEquals(rack, routes.select(config, 8).url)
+        routes.success(config.copy(url = rack), 410, 9)
+        assertEquals(rack, routes.select(config, 10).url)
+        assertTrue(routes.failed(config.copy(url = rack), SocketTimeoutException(), 11))
+        assertEquals(config.url, routes.select(config, 12).url)
+        assertTrue(routes.failed(config, java.net.ConnectException(), 13))
+        assertEquals(edge, routes.select(config, 14).url)
+        assertEquals(edge, routes.select(config, 900000).url)
+        assertFalse(routes.failed(custom, SocketTimeoutException(), 900001))
+        assertFalse(routes.failed(alt, HttpFailure(403), 900002))
+        assertTrue(routes.failed(alt, RelayUnavailable(), 900003))
+        assertEquals(config.url, routes.select(config, 900004).url)
+    }
+
+    @Test fun gatewayFailureAndLostPollDoNotCreateAnotherTask() {
+        val routes = AiRoutes(config.url, rack, edge)
+        val calls = mutableListOf<Pair<String, String?>>()
+        val feed = AiFeed({}, executor, routes) { actual, video, job ->
+            assertEquals(key, video)
+            calls += actual.url to job
+            when (calls.size) {
+                1 -> AiJob(id, false, emptyList(), "queued", 0, false)
+                2 -> throw RelayUnavailable()
+                3 -> throw AiConnectTimeout()
+                else -> AiJob(id, true, emptyList(), "ready", 100, false)
+            }
+        }
+        for (ms in listOf(0L, 3500L, 5000L, 16000L)) {
+            repeat(12) { feed.poll(key, config, ms) }
+            assertEquals(1, tasks.size)
+            tasks.removeFirst().run()
+        }
+        feed.poll(key, config, 90000)
+        assertTrue(tasks.isEmpty())
+        assertEquals(listOf(edge to null, edge to id, config.url to id, rack to id), calls)
+    }
+
+    @Test fun noConcurrentSubmissionsWhenEveryRouteFails() {
+        val calls = mutableListOf<String>()
+        val feed = AiFeed({}, executor, AiRoutes(config.url, rack, edge)) { actual, video, job ->
+            assertNull(job)
+            assertEquals(key, video)
+            calls += actual.url
+            throw AiConnectTimeout()
+        }
+        for (ms in listOf(0L, 1500L, 12000L, 89000L)) {
+            repeat(20) { feed.poll(key, config, ms) }
+            if (tasks.isNotEmpty()) tasks.removeFirst().run()
+        }
+        assertTrue(tasks.isEmpty())
+        assertEquals(listOf(edge, config.url, rack), calls)
+    }
+
+    @Test fun realTrafficSamplesUnusedLinesAndLearnsTheirLatency() {
+        val routes = AiRoutes(config.url, rack, edge)
+        repeat(12) {
+            val selected = routes.select(config, it.toLong())
+            assertEquals(edge, selected.url)
+            routes.success(selected, 490, it + 1L)
+        }
+        val sample = routes.select(config, 13)
+        assertEquals(config.url, sample.url)
+        routes.success(sample, 210, 14)
+        assertEquals(config.url, routes.select(config, 15).url)
+        assertTrue(routes.failed(sample, AiConnectTimeout(), 16))
+        assertEquals(edge, routes.select(config, 17).url)
+    }
 }

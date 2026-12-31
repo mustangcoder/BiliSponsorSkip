@@ -24,7 +24,14 @@ val personalBuild = providers.environmentVariable("BSS_PRIVATE_BUILD").orNull ==
 val pairingDir = rootProject.file("server/.cluster")
 val aiUrl = if (personalBuild) pairingDir.resolve("mobile.url").readText().trim() else ""
 val backupFile = if (personalBuild) pairingDir.resolve("mobile-backup.url") else null
+val edgeDir = backupFile?.parentFile
+val edgeUrl = edgeDir?.resolve("mobile-edge.url")?.takeIf { it.isFile }?.readText()?.trim().orEmpty()
 val backupUrl = backupFile?.takeIf { it.isFile }?.readText()?.trim().orEmpty()
+val edgePublic = if (edgeUrl.isEmpty()) "" else requireNotNull(edgeDir).resolve("edge.pub").readText().trim()
+if (edgeUrl.isNotEmpty()) {
+    require(edgePublic.matches(Regex("[A-Za-z0-9+/=]{500,720}")))
+    require(edgeUrl != aiUrl && edgeUrl != backupUrl && edgeUrl.matches(Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?")))
+}
 if (backupUrl.isNotEmpty()) {
     require(backupUrl != aiUrl && backupUrl.matches(Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?")))
 }
@@ -47,6 +54,8 @@ android {
 
     defaultConfig {
         applicationId = "com.retrsoft.bilisponsorskip"
+        buildConfigField("String", "AI_EDGE_PUBLIC", "\"$edgePublic\"")
+        buildConfigField("String", "AI_EDGE_URL", "\"$edgeUrl\"")
         buildConfigField("String", "AI_BACKUP_URL", "\"$backupUrl\"")
         buildConfigField("String", "AI_URL", "\"$aiUrl\"")
         buildConfigField("String", "AI_INVITE", "\"$aiInvite\"")
