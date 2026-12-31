@@ -4,14 +4,17 @@ import hashlib
 import os
 import re
 import secrets
+import sqlite3
 import ssl
 import threading
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Response
-from pydantic import Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from sponsor.queue import GpuStart, VideoMetadata
 
@@ -19,6 +22,21 @@ from sponsor.queue import GpuStart, VideoMetadata
 class Video(VideoMetadata):
     videoId: str = Field(pattern=r"^BV[A-Za-z0-9]{10}$")
     cid: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+
+
+class Attempt(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    at: int = Field(ge=0, le=2**40)
+    line: Literal["Altare", "ColoCrossing", "RackNerd"]
+    action: Literal["submit", "poll"]
+    result: Literal["ok", "connect_timeout", "read_timeout", "connect", "tls", "relay", "http", "task", "invalid"]
+    elapsed: int = Field(ge=0, le=86_400_000)
+    switched: bool
+
+
+Attempts = Annotated[list[Attempt], Field(min_length=1, max_length=24)]
+attempts_adapter = TypeAdapter(Attempts)
 
 
 def create_mobile(upstream, binding, invite_hash, tv_invite_hash="", edge_key=None):
@@ -106,6 +124,41 @@ def create_mobile(upstream, binding, invite_hash, tv_invite_hash="", edge_key=No
             raise HTTPException(404)
         return forward("/v1/jobs/" + job)
 
+    # 独立存储客户端尝试，避免重试、轮询和补报影响任务库的实时请求计数。
+    store = binding.with_name("routes.sqlite3")
+    with closing(sqlite3.connect(store)) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS attempts (
+                device TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
+                line TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL,
+                elapsed INTEGER NOT NULL, switched INTEGER NOT NULL, received INTEGER NOT NULL,
+                PRIMARY KEY(device,id)
+            );
+            CREATE INDEX IF NOT EXISTS route_attempt_time ON attempts(at);
+        """)
+
+    @app.post("/v1/metrics")
+    def metrics(
+        events: Attempts, authorization: str = Header(""), x_bss_device: str = Header("")
+    ):
+        check(authorization, x_bss_device)
+        now = int(time.time())
+        if any(row.at > now + 300 for row in events):
+            raise HTTPException(422)
+        with closing(sqlite3.connect(store, timeout=3)) as db, db:
+            db.executemany(
+                """INSERT INTO attempts(device,id,at,line,action,result,elapsed,switched,received)
+                   VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(device,id) DO NOTHING""",
+                [(x_bss_device or "phone", row.id, row.at, row.line, row.action, row.result,
+                  row.elapsed, row.switched, now) for row in events if row.at >= now - 30*86400],
+            )
+            db.execute("DELETE FROM attempts WHERE at < ?", (now - 30*86400,))
+        # 回执确认整批已处理，包括此前已入库但回执丢失的事件。
+        return Response(
+            content=f'{{"received":{len(events)}}}', media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+
     if edge_key:
         from sponsor.envelope import install_edge
 
@@ -114,6 +167,14 @@ def create_mobile(upstream, binding, invite_hash, tv_invite_hash="", edge_key=No
             if not isinstance(token, str) or device not in ("", "tv"):
                 raise HTTPException(401)
             auth = "Bearer " + token
+            if "metrics" in data:
+                if "video" in data or "job" in data:
+                    raise HTTPException(422)
+                try:
+                    events = attempts_adapter.validate_python(data["metrics"])
+                except ValidationError:
+                    raise HTTPException(422) from None
+                return metrics(events, auth, device)
             if "job" in data:
                 if not isinstance(data["job"], str) or "video" in data:
                     raise HTTPException(422)

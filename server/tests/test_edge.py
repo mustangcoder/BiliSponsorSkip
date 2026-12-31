@@ -99,3 +99,32 @@ def test_relay_only_passes_opaque_fixed_path():
             assert result.content == b"x..y.z.a" and result.headers["cache-control"] == "no-store"
         finally:
             server.shutdown()
+
+
+def test_encrypted_metrics_only_reach_the_device_store(key, tmp_path):
+    path, public = key
+    binding = tmp_path / "device"
+    token = "b" * 64
+    binding.write_text(hashlib.sha256(token.encode()).hexdigest())
+    row = {"id": "c"*32, "at": int(time.time()), "line": "Altare", "action": "poll",
+               "elapsed": 239, "result": "ok", "switched": True}
+    def reject(req):
+        raise AssertionError("上报数据不应进入任务队列")
+    with (
+        httpx.Client(transport=httpx.MockTransport(reject)) as backend,
+        TestClient(create_mobile(backend, binding, "d" * 64, "e" * 64, path)) as client,
+    ):
+        for _ in range(2):
+            body, secret = seal(public, {"device": "", "token": token, "metrics": [row]})
+            result = client.post("/v1/edge", content=body)
+            receipt = unseal(secret, result.content)
+            assert receipt["code"] == 200 and json.loads(receipt["body"]) == {"received": 1}
+        body, secret = seal(public, {"device": "tv", "token": token, "metrics": [row]})
+        assert unseal(secret, client.post("/v1/edge", content=body).content)["code"] == 401
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(tmp_path / "routes.sqlite3")) as db:
+        assert db.execute("select device, count(*) from attempts group by device").fetchall() == [
+            ("phone", 1)
+        ]

@@ -242,6 +242,34 @@ def link_retries(requests):
             accepted[key] = row
 
 
+def route_stats(now, path=Path("/var/lib/bss-phone/routes.sqlite3")):
+    # 按设备实际发起时间聚合，补报时间只用于判断数据新鲜度。快照不带事件标识。
+    day = 86400
+    midnight = (now + 28800) // day * day - 28800
+    windows = {
+        "last": (midnight - 21600, min(now, midnight + 21600)),
+        "today": (midnight, now),
+        "day": (now - day, now),
+        "week": (now - 7 * day, now),
+    }
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            result = {"received": dict(db.execute("SELECT device,MAX(received) FROM attempts GROUP BY device"))}
+            for key, bounds in windows.items():
+                result[key] = [
+                    list(row) for row in db.execute(
+                        """SELECT device,line,action,result,COUNT(*),SUM(elapsed),SUM(switched)
+                           FROM attempts WHERE at>=? AND at<? GROUP BY device,line,action,result""",
+                        bounds,
+                    )
+                ]
+            return result
+    except sqlite3.Error:
+        # 线路库不可用时其余看板仍应正常刷新。
+        return None
+
+
 def snapshot(archive=None):
     now = int(time.time())
     try:
@@ -341,6 +369,7 @@ def snapshot(archive=None):
         "trackingSince": tracking_since,
         "playback": playback,
         "deviceSince": device_since,
+        "routes": route_stats(now),
         "requests": requests,
         "logsAvailable": logs is not None,
         "scans": scans,

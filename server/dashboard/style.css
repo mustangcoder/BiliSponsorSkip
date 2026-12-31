@@ -88,3 +88,26 @@ form{padding:30px}form label{margin:20px 0 8px}form input,form button{width:100%
  #tabs button{padding-inline:2px}
  #tools #filter{flex-basis:100%}
 }
+
+.routes{margin-bottom:14px}
+#routeKind{gap:3px;flex-wrap:nowrap}
+#routeKind button{padding:5px 11px}
+#routeCards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin:15px 0 11px}
+.routeDevice{min-width:0}
+.routeDevice strong{color:var(--green);font-weight:600}
+.routeDevice+.routeDevice{border-left:1px solid var(--line);padding-left:23px}
+.routeDevice+.routeDevice strong{color:#a9bfff}
+.routeDevice .origins{margin:4px 0 0}
+.routeDevice .origins td{white-space:nowrap}
+.routeDevice .origins .good{color:var(--green)}
+.routeDevice .origins .partial{color:var(--gold)}
+.routeDevice .origins .routeErrors td{text-align:left;color:var(--red);font-size:12px;white-space:normal;padding:3px 0 6px}
+.routeDevice .origins tr:has(+.routeErrors){border:0}
+@media(max-width:900px){
+ #routeCards{grid-template-columns:1fr;gap:15px}
+ .routeDevice+.routeDevice{border:none;padding:0}
+ .routes{margin-bottom:9px}
+ #routeKind button{font-size:12px;padding:5px 8px}
+ .routeDevice .origins{font-size:12px}
+}
+@media(max-width:360px){.routeDevice .origins,.routeDevice .origins thead th{font-size:11px}.routes .line{gap:4px}}

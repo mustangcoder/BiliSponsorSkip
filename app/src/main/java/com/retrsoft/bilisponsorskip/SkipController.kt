@@ -48,7 +48,10 @@ internal class SkipController(
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeVideo = AtomicReference<VideoKey?>()
-    private val ai = AiFeed(::notifyUiStateChanged)
+    private val ai = AiFeed(
+        ::notifyUiStateChanged,
+        outbox = if (BuildConfig.AI_URL.isEmpty()) null else RouteOutbox(application) { settings.ai.config },
+    )
     private val segmentCache = ConcurrentHashMap<VideoKey, VideoSegments>()
     private val loading = ConcurrentHashMap.newKeySet<VideoKey>()
     private val retryAfter = ConcurrentHashMap<VideoKey, Long>()

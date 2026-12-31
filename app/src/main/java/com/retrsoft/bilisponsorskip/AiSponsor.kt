@@ -183,7 +183,7 @@ private val personalRoutes = AiRoutes(BuildConfig.AI_URL, BuildConfig.AI_BACKUP_
 
 private const val AI_CONNECT_TIMEOUT = 12_000
 
-private fun AiConfig.connect(path: String): HttpsURLConnection {
+internal fun AiConfig.connect(path: String): HttpsURLConnection {
     require(active)
     val connection = URI(url.trimEnd('/') + path).toURL().openConnection() as HttpsURLConnection
     if (url == BuildConfig.AI_URL || url == BuildConfig.AI_BACKUP_URL) {
@@ -282,6 +282,7 @@ internal class AiFeed(
         Thread(task, "BiliSponsorSkip-ai").apply { isDaemon = true }
     },
     private val routes: AiRoutes = personalRoutes,
+    private val outbox: RouteOutbox? = null,
     private val request: (AiConfig, SkipController.VideoKey, String?) -> AiJob = ::requestAi,
 ) {
     private class Session(val key: SkipController.VideoKey, val config: AiConfig) {
@@ -335,13 +336,19 @@ internal class AiFeed(
                 lineName = routes.label(route.url)
                 session.diagnostic = session.retrying ?: if (job == null) "正在提交" else "查询中 · ${job.summary()}"
             }
+            val at = System.currentTimeMillis() / 1000
             val started = System.nanoTime()
             val result = runCatching { request(route, key, job?.id) }
-            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            val finished = System.nanoTime()
+            val elapsedMs = (finished - started) / 1_000_000
+            // 已经发出的请求即使切换视频也要记录，统计故障不能干扰播放。
+            runCatching {
+                outbox?.add(routes.label(route.url), job != null, at, elapsedMs, result.exceptionOrNull())
+            }.onFailure { Log.d("线路统计写入失败 · ${it.javaClass.simpleName}") }
             val changed = synchronized(this) {
                 if (current !== session) return@execute
                 val previous = session.job?.segments.orEmpty()
-                val finishedAt = now + (System.nanoTime() - queuedAt) / 1_000_000
+                val finishedAt = now + (finished - queuedAt) / 1_000_000
                 val received = result.getOrNull()
                 if (received == null) {
                     // 保留任务号和已收到的片段。只有首次提交没有拿到任务号时才按同一视频和分 P 重发。

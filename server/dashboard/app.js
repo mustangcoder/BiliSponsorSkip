@@ -44,6 +44,41 @@ function renderDevices(rows,limits,total,hits){
   ' · 点击设备查看明细，新建任务只计首次入队。';
 }
 
+let routeKind='all';
+const routeReasons={connect_timeout:'连接超时',read_timeout:'读取超时',connect:'连接失败',tls:'TLS 错误',
+ relay:'中转失败',http:'HTTP 错误',task:'任务失败',invalid:'响应异常'};
+function renderRoutes(){
+ const snapshot=data.routes, rows=snapshot?.[span];
+ const available=Array.isArray(rows);
+ const attempts=available?rows.filter(r=>routeKind==='all'||r[2]===routeKind):[];
+ $('#routeCards').innerHTML=['phone','tv'].map(device=>{
+  const last=snapshot?.received?.[device];
+  const groups=['Altare','ColoCrossing','RackNerd'].map(line=>{
+   const list=attempts.filter(r=>r[0]===device&&r[1]===line);
+   const n=sum(list,r=>r[4]), ok=sum(list,r=>r[3]==='ok'?r[4]:0);
+   const ms=n?Math.round(sum(list,r=>r[5])/n):0;
+   const reasons=list.filter(r=>r[3]!=='ok').map(r=>(routeReasons[r[3]]||'其他')+' '+r[4]);
+   const time=ms<1000?ms+' ms':(ms/1000).toFixed(2)+' s';
+   const cells=n?[n,percent(ok,n),time,sum(list,r=>r[6])]:[available&&last?0:'—','—','—',available&&last?0:'—'];
+   return '<tr><th scope="row">'+line+'</th>'+cells.map((v,i)=>'<td'+(i===1&&n?' class="'+(n===ok?'good':'partial')+'"':'')+'>'+v+'</td>').join('')+'</tr>'+
+    (reasons.length?'<tr class="routeErrors"><td colspan="5">'+reasons.map(esc).join(' · ')+'</td></tr>':'');
+  });
+  const report=Number.isFinite(last)?'最近上报 '+stamp(last):available?'等待首次上报':'采集不可用';
+  return '<div class="routeDevice"><div class="line"><strong>'+devices[device]+'</strong><small>'+report+'</small></div>'+
+    '<table class="origins"><thead><tr><th>线路</th><th>请求</th><th>成功率</th><th>平均耗时</th><th>切入</th></tr></thead><tbody>'+groups.join('')+'</tbody></table></div>';
+ }).join('');
+ $('#routeNote').textContent=available?'按客户端发起时间统计，平均耗时含超时和失败。切入指自动切到该线路的次数。离线记录恢复后补报。':'暂无线路快照，请检查采集服务。';
+}
+$('#routeKind').addEventListener('click',e=>{
+ const b=e.target.closest('button[data-kind]');
+ if(!b)return;
+ routeKind=b.dataset.kind;
+ for(const item of $('#routeKind').querySelectorAll('button')){
+  item.classList.toggle('on',item===b);item.setAttribute('aria-pressed',String(item===b));
+ }
+ if(data)renderRoutes();
+});
+
 function renderSummary(results,limits){
  const [start,end]=limits;
  const since=data.trackingSince;
@@ -212,6 +247,7 @@ function render(){
  const cards=[['完成识别',results.length,'条','处理时长 '+duration(total)],['检出广告',hit.length,'条','检出占比 '+(results.length?(100*hit.length/results.length).toFixed(1)+'%':'—')],['广告片段',ranges.length,'段','合计 '+duration(saved)+' · 过半 '+count(hit,j=>coverage(j)>.5)+' 条'],['关注扫描',scans.length,'次','扫描失败 '+scanFailures.length+' 次 · 任务失败 '+failures.length+' 次']];
  $('#kpi').innerHTML=cards.map(([name,n,u,desc])=>'<div class="stat"><span>'+name+'</span><strong>'+n+'<b>'+u+'</b></strong><small>'+desc+'</small></div>').join('');
  renderSummary(results,limits);
+ renderRoutes();
  draw(results,start,end);
  $('#breakdown').innerHTML='<span>CPU 转录 <b>'+cpu+'</b></span><span>Kaggle GPU <b>'+gpu+'</b></span><span>转录方式未知 <b>'+(results.length-cpu-gpu)+'</b></span><span>社区已标记 <b>'+(sum(scans,s=>s.community||0))+'</b> 次</span>';
  $('#status').textContent=pending.length?'处理中 '+pending.length+' 条':'无排队任务';

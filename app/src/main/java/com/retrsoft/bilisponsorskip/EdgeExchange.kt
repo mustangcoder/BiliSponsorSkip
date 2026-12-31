@@ -1,6 +1,7 @@
 package com.retrsoft.bilisponsorskip
 
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -27,10 +28,11 @@ private val publicKey by lazy {
 internal class EdgeExchange {
     private val reply = ByteArray(32).also(random::nextBytes)
 
-    fun seal(token: String, job: String?, video: ByteArray?): ByteArray {
+    fun seal(token: String, job: String?, video: ByteArray?, metrics: JSONArray? = null): ByteArray {
         val data = JSONObject().put("at", System.currentTimeMillis() / 1000)
             .put("reply", encode(reply)).put("token", token).put("device", "")
-        if (job != null) data.put("job", job)
+        if (metrics != null) data.put("metrics", metrics)
+        else if (job != null) data.put("job", job)
         else data.put("video", JSONObject(requireNotNull(video).decodeToString()))
         val header = encode("""{"alg":"RSA-OAEP-256","enc":"A256GCM"}""".toByteArray())
         val secret = ByteArray(32).also(random::nextBytes)
@@ -62,18 +64,22 @@ internal class EdgeExchange {
     }
 }
 
-internal fun AiConfig.relay(job: String?, video: ByteArray?): String {
+internal fun AiConfig.relay(job: String?, video: ByteArray?, metrics: JSONArray? = null): String {
     require(active && url == BuildConfig.AI_EDGE_URL && url.isNotEmpty())
     // 外层只发密文，凭证和设备类型都不进入中转请求头或 URL。
     val result = try {
         val exchange = EdgeExchange()
-        val body = exchange.seal(token, job, video)
+        val body = exchange.seal(token, job, video, metrics)
         val connection = URI("$url/v1/edge").toURL().openConnection() as HttpsURLConnection
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.setRequestProperty("User-Agent", "BiliSponsorSkip/1.5.0 (Android)")
         exchange.open(connection.exchangeAi(body, envelope = true))
     } catch (e: SocketTimeoutException) {
+        throw e
+    } catch (e: java.net.SocketException) {
+        throw e
+    } catch (e: java.net.UnknownHostException) {
         throw e
     } catch (_: Exception) {
         // 网关拦截、异常页面或回执校验失败只影响当前线路。
