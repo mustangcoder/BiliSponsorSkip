@@ -35,7 +35,8 @@ internal fun failureLabel(error: Throwable?): String = when (error) {
     }
     is TaskFailure -> error.reason
     is UnknownHostException -> "域名解析失败"
-    is SocketTimeoutException -> "连接或读取超时"
+    is AiConnectTimeout -> "连接超时"
+    is SocketTimeoutException -> "读取超时"
     is ConnectException -> "无法连接"
     is SSLException -> "TLS 连接或证书异常"
     is JSONException, is IllegalArgumentException, is ClassCastException -> "响应格式或视频校验失败"
@@ -58,4 +59,29 @@ internal data class PlaybackStatus(
     val community: String,
     val ai: String,
     val skip: String,
+    val backup: Boolean = false,
 )
+
+// 常驻一行只展示当前结果。完整视频标识、播放进度和重试信息留在详情里。
+internal fun PlaybackStatus.brief(): String {
+    val status = ai.removePrefix("查询中 · ")
+    if (status.startsWith("服务端返回社区标记")) return "社区 · ${status.substringAfter(" · ")}"
+    if (community.startsWith("已有 ") && !status.contains("失败")) {
+        return "社区 · ${community.removePrefix("已有 ").removeSuffix("赞助标记")}"
+    }
+    val message = when {
+        status.contains("失败 · ") -> status.substringAfter("失败 · ").substringBefore(" · ")
+        status.startsWith("分析完成 · ") -> status.substringAfter(" · ")
+        status.startsWith("转录分析中 · ") -> "分析 " + status.substringAfter("已处理 ").removeSuffix(" · 0 段")
+        status == "已受理 · 等待处理" -> "排队中"
+        status.endsWith("AI 开关已关闭") -> "已关闭"
+        status.endsWith("等待 BV 号和 CID") -> when {
+            player.startsWith("等待播放器") -> "等待播放器"
+            else -> "等待视频信息"
+        }
+        status.endsWith("等待社区查询") -> "查询社区"
+        status.contains("等待播放进度") -> "等待播放"
+        else -> status.removePrefix("未提交 · ")
+    }
+    return if (backup) "AI 备 · $message" else "AI · $message"
+}

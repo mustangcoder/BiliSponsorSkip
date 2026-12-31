@@ -96,14 +96,14 @@ class PhoneDiagnosticsTest {
         looper.idle()
         assertEquals(count + 1, root.childCount)
         val label = root.getChildAt(count) as TextView
-        assertTrue(label.text.contains("手机端"))
+        assertEquals(1, label.maxLines)
         assertTrue(label.text.contains("12%"))
-        assertTrue(label.text.contains("CID 123"))
+        assertFalse(label.text.contains("CID"))
         assertFalse(label.isFocusable)
         label.performClick()
-        assertFalse(label.text.contains("CID"))
+        assertTrue(label.text.contains("CID 123"))
         label.performClick()
-        assertTrue(label.text.contains("CID"))
+        assertFalse(label.text.contains("CID"))
         overlay.enabled = false
         val n = reads
         looper.idleFor(Duration.ofSeconds(3))
@@ -116,5 +116,46 @@ class PhoneDiagnosticsTest {
         looper.idleFor(Duration.ofSeconds(2))
         assertEquals(count, root.childCount)
         assertEquals(pausedReads, reads)
+    }
+
+    @Test fun compactProgressFailureAndTimedDetails() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val root = activity.window.decorView as ViewGroup
+        val looper = shadowOf(Looper.getMainLooper())
+        var data = PlaybackStatus(true, "播放中", SkipController.VideoKey("BV1aaaaaaaaa", "123"),
+            "无赞助标记", "查询中 · 转录分析中 · 已处理 12% · 0 段", "自动跳过")
+        val panel = StatusPanel(activity) { data }
+        val label = panel.label
+        root.addView(label, ViewGroup.LayoutParams(-2, -2))
+        label.post(panel)
+        looper.idle()
+        assertEquals("AI · 分析 12%", label.text.toString())
+        assertEquals(1, label.maxLines)
+        assertTrue(label.maxWidth <= root.resources.displayMetrics.widthPixels * 0.55)
+        data = data.copy(ai = "转录分析中 · 已处理 53% · 1 段")
+        looper.idleFor(java.time.Duration.ofSeconds(2))
+        assertTrue(label.text.contains("53%"))
+        assertTrue(label.text.contains("1 段"))
+        data = data.copy(ai = "查询 失败 · HTTP 503 服务暂不可用 · 10 秒后重试")
+        panel.render()
+        assertTrue(label.text.contains("HTTP 503"))
+        assertFalse(label.text.contains("重试"))
+        label.performClick()
+        assertTrue(label.text.contains("10 秒后重试"))
+        assertTrue(label.text.contains("CID 123"))
+        looper.idleFor(java.time.Duration.ofSeconds(9))
+        assertEquals(1, label.maxLines)
+        assertFalse(label.text.contains("CID"))
+        data = data.copy(ai = "服务端返回社区标记 · 2 段")
+        panel.render()
+        assertEquals("社区 · 2 段", label.text.toString())
+        label.performClick()
+        data = data.copy(video = SkipController.VideoKey("BV1bbbbbbbbb", "456"), ai = "分析完成 · 未检出广告")
+        panel.render()
+        assertEquals("AI · 未检出广告", label.text.toString())
+        data = data.copy(ai = "分析完成 · 广告 3 段")
+        panel.render()
+        assertEquals("AI · 广告 3 段", label.text.toString())
+        label.removeCallbacks(panel)
     }
 }

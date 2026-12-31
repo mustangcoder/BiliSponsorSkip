@@ -1,12 +1,12 @@
 package com.retrsoft.bilisponsorskip
 
 import android.app.Activity
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -53,7 +53,7 @@ internal class DiagnosticOverlay(
             val root = activity.window.decorView as? FrameLayout ?: return
             val view = StatusPanel(activity, status)
             root.addView(view.label, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
-                marginEnd = view.dp(12)
+                marginEnd = view.dp(8)
                 topMargin = view.dp(50) + (root.rootWindowInsets?.systemWindowInsetTop ?: 0)
             })
             panel = view
@@ -77,7 +77,7 @@ internal class StatusPanel(
     private val status: () -> PlaybackStatus,
 ) : Runnable {
     private val scale = activity.resources.displayMetrics.density
-    private var expanded = true
+    private var detailsUntil = 0L
     private var lastWidth = 0
     private var last: PlaybackStatus? = null
 
@@ -85,19 +85,16 @@ internal class StatusPanel(
 
     val label = TextView(activity).apply {
         background = GradientDrawable().apply {
-            setColor(0xe5101927.toInt())
-            setStroke(dp(1), 0x604ddcca)
-            cornerRadius = dp(10).toFloat()
+            setColor(0xb8141a22.toInt())
+            cornerRadius = dp(8).toFloat()
         }
-        elevation = dp(24).toFloat()
+        elevation = dp(4).toFloat()
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
         setTextColor(0xfff6faff.toInt())
-        setLineSpacing(dp(3).toFloat(), 1f)
-        setPadding(dp(12), dp(8), dp(12), dp(8))
         includeFontPadding = false
+        ellipsize = TextUtils.TruncateAt.END
         setOnClickListener {
-            expanded = !expanded
-            last = null
+            detailsUntil = if (detailsUntil == 0L) SystemClock.uptimeMillis() + 8_000 else 0L
             update()
         }
         isFocusable = false
@@ -107,51 +104,55 @@ internal class StatusPanel(
     override fun run() {
         if (!label.isAttachedToWindow) return
         update()
-        label.postDelayed(this, if (expanded) 700 else 2000)
+        label.postDelayed(this, 1000)
     }
 
     private fun update() {
         runCatching { render() }.onFailure {
             last = null
-            label.text = "AI 诊断 · 读取状态异常"
+            label.text = "AI · 状态异常"
         }
     }
 
     fun render() {
-        val full = expanded
         val data = status()
-        val rootWidth = label.rootView.width.takeIf { it > 0 } ?: label.resources.displayMetrics.widthPixels
-        if (lastWidth == rootWidth && (last == data || (!full && last?.active == data.active))) return
-        val available = (rootWidth - dp(24)).coerceAtLeast(dp(100))
-        if (last == null || lastWidth != rootWidth) {
-            label.width = minOf(dp(if (full) 314 else 134), available)
+        if (data.video != last?.video || SystemClock.uptimeMillis() >= detailsUntil) detailsUntil = 0L
+        val full = detailsUntil != 0L
+        val width = label.rootView.width.takeIf { it > 0 } ?: label.resources.displayMetrics.widthPixels
+        val changed = lastWidth != width || full != (label.maxLines > 1) || last == null
+        if (!changed && last == data) return
+        if (changed) {
+            label.maxLines = if (full) 6 else 1
+            label.maxWidth = if (full) {
+                minOf(dp(284), (width - dp(24)).coerceAtLeast(1))
+            } else {
+                minOf(dp(184), width / 2)
+            }
+            val horizontal = dp(if (full) 10 else 7)
+            val vertical = dp(if (full) 7 else 4)
+            label.setPadding(horizontal, vertical, horizontal, vertical)
+            label.setLineSpacing(if (full) dp(2).toFloat() else 0f, 1f)
         }
+        lastWidth = width
         last = data
-        lastWidth = rootWidth
-        val mint = 0xff75ecd4.toInt()
-        val amber = 0xffffce83.toInt()
-        val muted = 0xffa8bdd6.toInt()
-        val out = SpannableStringBuilder()
-        fun part(value: String, color: Int, bold: Boolean = false) {
-            val start = out.length
-            out.append(value)
-            out.setSpan(ForegroundColorSpan(color), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (bold) out.setSpan(StyleSpan(Typeface.BOLD), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val brief = data.brief()
+        val accent = when {
+            !data.active || "失败" in data.ai || "失败" in data.skip -> 0xffffce83.toInt()
+            brief.startsWith("社区") -> 0xffa9d4ff.toInt()
+            else -> 0xff91f5d9.toInt()
         }
-        part("AI 诊断", mint, true)
-        part(if (full) "   手机端 · " else "  ·  ", muted)
-        part(if (data.active) "已开启" else "未启用", if (data.active) mint else amber)
-        part(if (full) "     点按收起" else "  ＋", muted)
+        if (!full && !changed && label.text.toString() == brief && label.currentTextColor == accent) return
         if (full) {
-            part("\n播放   ", muted)
-            out.append(data.player).append(" · ").append(data.skip)
-            part("\n视频   ", muted)
-            out.append(data.video?.let { "${it.bvid} · CID ${it.cid}" } ?: "未取得标识")
-            part("\n社区   ", muted)
-            out.append(data.community)
-            part("\n识别   ", muted)
-            part(data.ai, if (data.ai.contains("失败") || data.ai.startsWith("未提交")) amber else mint, true)
+            val out = SpannableStringBuilder(if (data.backup) "AI 备用 · " else "AI · ").append(data.ai)
+            out.setSpan(ForegroundColorSpan(accent), 0, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            out.append("\n").append(data.player).append(" · ").append(data.skip)
+            out.append("\n社区 · ").append(data.community)
+            data.video?.let { out.append("\n${it.bvid} · CID ${it.cid}") }
+            label.setTextColor(0xfff6faff.toInt())
+            label.text = out
+        } else {
+            label.setTextColor(accent)
+            label.text = brief
         }
-        label.text = out
     }
 }

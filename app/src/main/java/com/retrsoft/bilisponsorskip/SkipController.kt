@@ -269,7 +269,7 @@ internal class SkipController(
             CategoryMode.MANUAL_SKIP -> "手动跳过"
             CategoryMode.AUTO_SKIP -> "自动跳过"
         }
-        return PlaybackStatus(config.active, player, key, community, status, skip)
+        return PlaybackStatus(config.active, player, key, community, status, skip, backup = ai.usingBackup)
     }
 
     fun categoryColor(category: String, preview: Boolean): Int = settings.current.categoryColor(category, preview)

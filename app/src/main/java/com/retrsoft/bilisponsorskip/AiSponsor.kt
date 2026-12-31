@@ -2,9 +2,16 @@ package com.retrsoft.bilisponsorskip
 
 import android.util.Base64
 import org.json.JSONObject
+import java.io.EOFException
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.net.URI
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -94,23 +101,61 @@ private val personalTls by lazy {
     SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }.socketFactory
 }
 
+// 只给内置入口选路。保留原始配置和任务号，串行重试，不并发提交。
+internal class AiRoutes(private val primary: String, private val backup: String) {
+    @Volatile
+    private var backupUntil = 0L
+
+    fun select(config: AiConfig, now: Long = System.nanoTime() / 1_000_000): AiConfig =
+        if (config.url == primary && backup.isNotEmpty() && now < backupUntil) config.copy(url = backup)
+        else config
+
+    fun failed(attempt: AiConfig, error: Throwable?, now: Long = System.nanoTime() / 1_000_000): Boolean {
+        if (backup.isEmpty()) return false
+        if (error !is SocketTimeoutException && error !is SocketException &&
+            error !is UnknownHostException && error !is EOFException) return false
+        backupUntil = when (attempt.url) {
+            primary -> now + 5 * 60_000L
+            backup -> 0L
+            else -> return false
+        }
+        return true
+    }
+}
+
+private val personalRoutes = AiRoutes(BuildConfig.AI_URL, BuildConfig.AI_BACKUP_URL)
+
+private const val AI_CONNECT_TIMEOUT = 12_000
+
 private fun AiConfig.connect(path: String): HttpsURLConnection {
     require(active)
     val connection = URI(url.trimEnd('/') + path).toURL().openConnection() as HttpsURLConnection
-    if (url == BuildConfig.AI_URL) connection.sslSocketFactory = personalTls
+    if (url == BuildConfig.AI_URL || url == BuildConfig.AI_BACKUP_URL) {
+        connection.sslSocketFactory = personalTls
+    }
     connection.instanceFollowRedirects = false
     connection.useCaches = false
-    connection.connectTimeout = 7_000
-    connection.readTimeout = 40_000
     connection.setRequestProperty("Authorization", "Bearer $token")
     return connection
 }
 
 internal fun pairDevice(config: AiConfig): Int {
     require(config.url == BuildConfig.AI_URL && BuildConfig.AI_INVITE.isNotBlank())
+    val route = personalRoutes.select(config)
+    return try {
+        pairOnce(route)
+    } catch (e: IOException) {
+        if (!personalRoutes.failed(route, e)) throw e
+        // 配对复用同一设备令牌。收到明确的 HTTP 拒绝时不换线。
+        pairOnce(personalRoutes.select(config))
+    }
+}
+
+private fun pairOnce(config: AiConfig): Int {
     val connection = config.connect("/v1/pair")
     try {
         connection.requestMethod = "POST"
+        connection.connectTimeout = AI_CONNECT_TIMEOUT
         connection.readTimeout = 10_000
         connection.setRequestProperty("X-Enrollment", BuildConfig.AI_INVITE)
         connection.doOutput = true
@@ -123,19 +168,33 @@ internal fun pairDevice(config: AiConfig): Int {
 }
 
 internal fun requestAi(config: AiConfig, key: SkipController.VideoKey, job: String?): AiJob {
+    val payload = if (job == null) PlaybackInfo.payload(key.bvid, key.cid).toString().toByteArray() else null
     val connection = config.connect("/v1/jobs" + (job?.let { "/$it" } ?: ""))
+    val raw = connection.exchangeAi(payload)
+    return parseAiJob(raw, key).also { require(job == null || it.id == job) }
+}
+
+internal class AiConnectTimeout : SocketTimeoutException()
+
+internal fun HttpURLConnection.exchangeAi(payload: ByteArray?): String {
+    var connected = false
     try {
-        connection.setRequestProperty("Accept", "application/json")
-        if (job == null) {
-            connection.requestMethod = "POST"
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/json")
-            val payload = PlaybackInfo.payload(key.bvid, key.cid)
-            connection.outputStream.use { it.write(payload.toString().toByteArray()) }
+        connectTimeout = AI_CONNECT_TIMEOUT
+        readTimeout = 40_000
+        setRequestProperty("Accept", "application/json")
+        if (payload != null) {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setFixedLengthStreamingMode(payload.size)
         }
-        val code = connection.responseCode
+        // 在写入请求前显式建立 HTTPS 连接，握手阶段超时也归为连接超时。
+        connect()
+        connected = true
+        if (payload != null) outputStream.use { it.write(payload) }
+        val code = responseCode
         if (code != 200) throw HttpFailure(code)
-        val raw = connection.inputStream.bufferedReader().use { reader ->
+        return inputStream.bufferedReader().use { reader ->
             val buf = CharArray(4096)
             buildString {
                 while (true) {
@@ -146,29 +205,42 @@ internal fun requestAi(config: AiConfig, key: SkipController.VideoKey, job: Stri
                 }
             }
         }
-        return parseAiJob(raw, key).also { require(job == null || it.id == job) }
+    } catch (error: IOException) {
+        val timeout = generateSequence<Throwable>(error) { it.cause }
+            .take(6).filterIsInstance<SocketTimeoutException>().firstOrNull() ?: throw error
+        if (!connected) throw AiConnectTimeout()
+        throw timeout
     } finally {
-        connection.disconnect()
+        disconnect()
     }
 }
 
 // 只在收到播放进度时发起查询。每次切换视频或更改配置，旧会话的回执立即失效。
-internal class AiFeed(private val onChanged: () -> Unit) {
+internal class AiFeed(
+    private val onChanged: () -> Unit,
+    private val executor: Executor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "BiliSponsorSkip-ai").apply { isDaemon = true }
+    },
+    private val routes: AiRoutes = personalRoutes,
+    private val request: (AiConfig, SkipController.VideoKey, String?) -> AiJob = ::requestAi,
+) {
     private class Session(val key: SkipController.VideoKey, val config: AiConfig) {
         var job: AiJob? = null
         var nextAt = 0L
         var failures = 0
+        var retrying: String? = null
         var diagnostic = "等待提交"
     }
 
     private var current: Session? = null
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "BiliSponsorSkip-ai").apply { isDaemon = true }
-    }
+    @Volatile
+    var usingBackup = false
+        private set
 
     @Synchronized
     fun clear() {
         current = null
+        usingBackup = false
     }
 
     @Synchronized
@@ -180,43 +252,54 @@ internal class AiFeed(private val onChanged: () -> Unit) {
 
     @Synchronized
     fun poll(key: SkipController.VideoKey, config: AiConfig, now: Long) {
-        if (!config.active) return
+        if (!config.active) {
+            clear()
+            return
+        }
         val session = current?.takeIf { it.key == key && it.config == config }
-            ?: Session(key, config).also { current = it }
+            ?: Session(key, config).also {
+                current = it
+                usingBackup = false
+            }
         if (session.job?.finished == true || now < session.nextAt) return
+        val queuedAt = System.nanoTime()
         session.nextAt = Long.MAX_VALUE
         val job = session.job
         val action = if (job == null) "提交" else "查询"
-        session.diagnostic = if (job == null) "等待提交" else job.summary()
+        session.diagnostic = session.retrying ?: job?.summary() ?: "等待提交"
         executor.execute {
+            val route = routes.select(config)
             synchronized(this) {
                 if (current !== session) return@execute
-                session.diagnostic = if (job == null) "正在提交" else "查询中 · ${job.summary()}"
+                usingBackup = route.url != config.url
+                session.diagnostic = session.retrying ?: if (job == null) "正在提交" else "查询中 · ${job.summary()}"
             }
-            val result = runCatching { requestAi(config, key, job?.id) }
+            val result = runCatching { request(route, key, job?.id) }
             val changed = synchronized(this) {
                 if (current !== session) return@execute
                 val previous = session.job?.segments.orEmpty()
+                val finishedAt = now + (System.nanoTime() - queuedAt) / 1_000_000
                 val received = result.getOrNull()
                 if (received == null) {
-                    session.failures++
-                    session.nextAt = when (session.failures) {
-                        1 -> System.currentTimeMillis() + 10_000L
-                        2 -> System.currentTimeMillis() + 60_000L
-                        else -> Long.MAX_VALUE
+                    // 保留任务号和已收到的片段。只有首次提交没有拿到任务号时才按同一视频和分 P 重发。
+                    val error = result.exceptionOrNull()
+                    val fastRetry = routes.failed(route, error) || error is SocketTimeoutException
+                    val delaySeconds = when (++session.failures) {
+                        1 -> if (fastRetry) 1 else 10
+                        2 -> if (fastRetry) 10 else 60
+                        else -> 0
                     }
-                    val retry = when (session.failures) {
-                        1 -> "10 秒后重试"
-                        2 -> "60 秒后重试"
-                        else -> "重试结束"
-                    }
-                    session.diagnostic = "$action 失败 · ${failureLabel(result.exceptionOrNull())} · $retry"
-                    session.job = null
+                    session.nextAt = if (delaySeconds == 0) Long.MAX_VALUE else finishedAt + delaySeconds * 1000L
+                    val reason = failureLabel(error)
+                    session.retrying = if (fastRetry && delaySeconds > 0) "$action 失败 · $reason，重试中" else null
+                    val retry = if (delaySeconds == 0) "重试结束" else "${delaySeconds} 秒后重试"
+                    session.diagnostic = "$action 失败 · $reason · $retry"
                 } else {
                     session.failures = 0
+                    session.retrying = null
                     session.job = received
                     session.diagnostic = received.summary()
-                    session.nextAt = System.currentTimeMillis() + 3_000L
+                    session.nextAt = finishedAt + 3_000L
                 }
                 session.job?.segments.orEmpty() != previous
             }

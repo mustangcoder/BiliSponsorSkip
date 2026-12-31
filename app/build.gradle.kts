@@ -23,6 +23,12 @@ val hasReleaseSigning = listOf(
 val personalBuild = providers.environmentVariable("BSS_PRIVATE_BUILD").orNull == "1"
 val pairingDir = rootProject.file("server/.cluster")
 val aiUrl = if (personalBuild) pairingDir.resolve("mobile.url").readText().trim() else ""
+val backupFile = if (personalBuild) pairingDir.resolve("mobile-backup.url") else null
+val backupUrl = backupFile?.takeIf { it.isFile }?.readText()?.trim().orEmpty()
+if (backupUrl.isNotEmpty()) {
+    require(backupUrl != aiUrl && backupUrl.matches(Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?")))
+}
+
 val aiInvite = if (personalBuild) pairingDir.resolve("enroll.token").readText().trim() else ""
 val aiCa = if (personalBuild) Base64.getEncoder().encodeToString(pairingDir.resolve("ca.crt").readBytes()) else ""
 if (personalBuild) {
@@ -41,6 +47,7 @@ android {
 
     defaultConfig {
         applicationId = "com.retrsoft.bilisponsorskip"
+        buildConfigField("String", "AI_BACKUP_URL", "\"$backupUrl\"")
         buildConfigField("String", "AI_URL", "\"$aiUrl\"")
         buildConfigField("String", "AI_INVITE", "\"$aiInvite\"")
         buildConfigField("String", "AI_CA", "\"$aiCa\"")
